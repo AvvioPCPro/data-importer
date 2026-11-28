@@ -69,6 +69,10 @@ const DATA_HEADER_ARM_ATTEMPTS = 'ARM_ATTEMPTS_LEFT';
 const ARM_HOURS_ON_REGISTRATION = 24;
 const ARM_HOURS_ON_RESTORE = 2;
 const ARM_MAX_DELIVERIES = 3;
+// Test VM only (VMware Workstation on the developer PC): always armed and never consumed,
+// so automated test runs need no "Prepara ripristino". Still requires POWERSHELL_API_KEY.
+// Normalized form (see normalizeSerial). Never add a real customer PC here.
+const TEST_VM_SERIALS = ['VMWARE-564D16E9C20EA58E-0AB3AACEEB692847'];
 const ENCRYPTED_DATA_COLUMNS = [
   DATA_COL.LOCAL_ACCOUNT,
   DATA_COL.OFFICE_KEY,
@@ -105,6 +109,11 @@ const SESSION_TTL_SECONDS = 21600;      // CacheService hard limit: 6 hours
 const RETENTION_MONTHS = 24;
 // AUDIT_LOG rows are kept this many days: it only serves recent troubleshooting.
 const AUDIT_LOG_RETENTION_DAYS = 7;
+// Provisioning logs uploaded by the PCs (Drive folder PROVISIONING_LOG_FOLDER) are kept this many days.
+const PROVISIONING_LOG_RETENTION_DAYS = 90;
+const PROVISIONING_LOG_FOLDER = 'AvvioPC_Logs';
+const PROVISIONING_LOG_MAX_FILES = 20;
+const PROVISIONING_LOG_MAX_BYTES = 2 * 1024 * 1024;   // per upload, decoded
 const LOGIN_MAX_FAILURES = 5;
 const LOGIN_LOCKOUT_SECONDS = 900;      // 15 minutes
 const LOCK_TIMEOUT_MS = 10000;
@@ -153,7 +162,8 @@ const AUTO_GENERATED_SECRETS = [
   'PRINT_DAEMON_KEY',     // print daemon
   'ENCRYPTION_KEY',       // AES key for sheet fields
   'MAC_KEY',              // HMAC key for ciphertext integrity
-  'PIN_PEPPER'            // secret pepper for PIN hashes
+  'PIN_PEPPER',           // secret pepper for PIN hashes
+  'LOG_READER_KEY'        // read access to the provisioning logs (developer PC only, never on the USB stick)
 ];
 
 const MANUAL_SECRETS = [
@@ -663,7 +673,8 @@ function doGet(e) {
  * POST routes:
  *   - login                              (APP_API_KEY + PIN)
  *   - get_print_jobs, confirm_print_jobs (PRINT_DAEMON_KEY)
- *   - provision_serial                   (POWERSHELL_API_KEY)
+ *   - provision_serial, upload_logs      (POWERSHELL_API_KEY)
+ *   - list_logs, get_logs                (LOG_READER_KEY, developer PC only)
  *   - everything else                    (valid session token required)
  * A request without "action" is treated as insert_record (legacy clients).
  */
@@ -693,6 +704,23 @@ function doPost(e) {
       }
       return successResponse(handleProvisioningRequest(payload.serial));
     }
+    if (action === 'upload_logs') {
+      enforceRateLimit('log_upload', 60, 60);
+      if (!isValidKey(payload.api_key, 'POWERSHELL_API_KEY')) {
+        writeAuditLog('powershell', 'upload_logs', '-', 'DENIED');
+        throw new AppError(MSG.UNAUTHORIZED);
+      }
+      return successResponse(handleLogUpload(payload));
+    }
+    // Reading the logs uses its own key: POWERSHELL_API_KEY ships on every USB stick.
+    if (action === 'list_logs' || action === 'get_logs') {
+      enforceRateLimit('log_reader', 30, 60);
+      if (!isValidKey(payload.api_key, 'LOG_READER_KEY')) {
+        writeAuditLog('log_reader', action, '-', 'DENIED');
+        throw new AppError(MSG.UNAUTHORIZED);
+      }
+      return successResponse(action === 'list_logs' ? handleLogList(payload) : handleLogFetch(payload));
+    }
 
     // Authenticated routes: the identity comes from the server-side session.
     const session = requireSession(payload.token);
@@ -703,6 +731,8 @@ function doPost(e) {
         return successResponse(handleCheckSerial(payload, session));
       case 'insert_record':
         return successResponse(handleInsertRecord(payload, session));
+      case 'update_record':
+        return successResponse(handleUpdateRecord(payload, session));
       case 'delete_record':
         return successResponse(handleDeleteRecord(payload, session));
       case 'reprint':
@@ -911,6 +941,60 @@ function handleInsertRecord(payload, session) {
   });
 }
 
+// Corrects an existing record of the operator's own store (e.g. a mistyped password): every
+// editable field is replaced and encrypted again, the report goes back to the print queue.
+// Timestamp, operator, store, serial and the arming state (ARMED_UNTIL, ARM_ATTEMPTS_LEFT) are
+// kept: a correction must not re-enable the serial. AUDIT_LOG records which fields changed,
+// never their values.
+function handleUpdateRecord(payload, session) {
+  const record = validateRecordPayload(payload);
+
+  return withScriptLock(function () {
+    const sheet = getSheetOrThrow(SHEET_DATA);
+    const data = sheet.getDataRange().getValues();
+    const rowIndex = findRecordRow(data, record.pcSerial);
+
+    if (rowIndex === -1) {
+      throw new AppError('Record non trovato.');
+    }
+    if (String(data[rowIndex][DATA_COL.STORE_ID]).trim() !== session.storeId) {
+      writeAuditLog(session.operatorId, 'update_record', record.pcSerial, 'DENIED');
+      throw new AppError('Non hai i permessi per modificare record di altri negozi.');
+    }
+
+    const row = data[rowIndex];
+    const keys = loadCryptoKeys();
+    const fields = [
+      { col: DATA_COL.LOCAL_ACCOUNT, label: 'account locale', value: record.localAccount, secret: true },
+      { col: DATA_COL.OFFICE_SUITE, label: 'office', value: record.officeSuite, secret: false },
+      { col: DATA_COL.OFFICE_KEY, label: 'chiave office', value: record.officeKey, secret: true },
+      { col: DATA_COL.ANTIVIRUS, label: 'antivirus', value: record.antivirus, secret: false },
+      { col: DATA_COL.ANTIVIRUS_KEY, label: 'chiave antivirus', value: record.antivirusKey, secret: true },
+      { col: DATA_COL.CYBER, label: 'cyber', value: record.cyber, secret: false },
+      { col: DATA_COL.MS_ACCOUNT, label: 'account microsoft', value: record.msAccount, secret: true },
+      { col: DATA_COL.MS_PASSWORD, label: 'password microsoft', value: record.msPassword, secret: true },
+      { col: DATA_COL.WINDOWS_UPDATE, label: 'windows update', value: record.windowsUpdate, secret: false }
+    ];
+
+    const changed = [];
+    const newValues = fields.map(function (f) {
+      const current = f.secret ? decryptField(row[f.col], keys) : String(row[f.col]);
+      if (String(current) !== String(f.value)) changed.push(f.label);
+      return f.secret ? encryptField(f.value) : f.value;
+    });
+
+    if (changed.length === 0) {
+      return { message: 'Nessuna modifica: i dati sono uguali a quelli registrati.' };
+    }
+
+    // Columns LOCAL_ACCOUNT..WINDOWS_UPDATE are contiguous (4..12)
+    sheet.getRange(rowIndex + 1, DATA_COL.LOCAL_ACCOUNT + 1, 1, newValues.length).setValues([newValues]);
+    sheet.getRange(rowIndex + 1, DATA_COL.PRINT_STATUS + 1).setValue(PRINT_STATUS.PENDING);
+    writeAuditLog(session.operatorId, 'update_record', record.pcSerial, 'SUCCESS: ' + changed.join(', '));
+    return { message: 'Dati aggiornati (' + changed.join(', ') + '). Il report corretto è in stampa.' };
+  });
+}
+
 function handleDeleteRecord(payload, session) {
   const serial = normalizeSerial(payload.pc_serial);
 
@@ -1035,6 +1119,11 @@ function handleProvisioningRequest(rawSerial) {
     }
 
     const row = data[rowIndex];
+    if (TEST_VM_SERIALS.indexOf(serial) !== -1) {
+      writeAuditLog('powershell', 'provisioning', serial, 'SUCCESS (test VM, arming bypassed)');
+      return buildProvisioningResponse(row);
+    }
+
     if (!isRowArmed(row)) {
       // Same answer as an unknown serial, so the response does not reveal that it exists.
       writeAuditLog('powershell', 'provisioning', serial, 'NOT_ARMED');
@@ -1248,12 +1337,14 @@ function buildPrintValues(job, catalog) {
     values['DESCRIPTION_' + slot] = entry ? entry.desc : '';
   }
 
-  // Slot 08: cyber security.
+  // Slot 08: Unieuro Cyber Protection (CONFIG_SOFTWARE row 08A; slot 09 is the office suite).
   const cyberEntry = catalog['08A'];
   values.APPLICATION_08 = cyberEntry ? cyberEntry.name : 'Cyber Security';
   values.DESCRIPTION_08 = cyberEntry ? cyberEntry.desc : 'Protezione avanzata integrata.';
-  values.CYBER_STATUS =
-    String(job.cyber).trim().toLowerCase() === 'no' ? 'Non richiesto' : 'Installato';
+  const cyberInstalled = String(job.cyber).trim().toLowerCase() !== 'no';
+  values.CYBER_STATUS = cyberInstalled ? 'Installato' : 'Non richiesto';
+  // The status box is printed only when the product was not sold (installed products need no badge).
+  values.CYBER_STATUS_DISPLAY = cyberInstalled ? 'none' : 'flex';
 
   Object.assign(values, buildOfficeValues(job, catalog), buildAntivirusValues(job, catalog));
   return values;
@@ -1261,6 +1352,7 @@ function buildPrintValues(job, catalog) {
 
 function buildOfficeValues(job, catalog) {
   const isMsOffice = String(job.office_suite).toLowerCase() === 'ms_office';
+  // Slot 09: 09A = Microsoft 365, 09B = LibreOffice.
   const entry = catalog[isMsOffice ? '09A' : '09B'];
   const values = {
     APPLICATION_09: entry ? entry.name : '',
@@ -1529,7 +1621,226 @@ function purgeExpiredRecords() {
 
   // Same nightly trigger: keeps AUDIT_LOG small
   purgeOldAuditLog();
+  // Same nightly trigger: old provisioning logs on Drive
+  try {
+    purgeOldProvisioningLogs();
+  } catch (error) {
+    writeAuditLog('system', 'log_purge', '-', 'ERROR');
+  }
   return deletedCount;
+}
+
+// ---- Provisioning logs on Drive -----------------------------------------
+// Phase 3 of every PC uploads its (already sanitized) logs at the end, so problem machines
+// can be analysed later without a USB stick. One subfolder per run:
+//   AvvioPC_Logs/<yyyy-MM-dd_HHmmss>_<SERIAL>_<OUTCOME>/phaseN.log
+
+function getProvisioningLogRoot() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('PROVISIONING_LOG_FOLDER_ID');
+  if (id) {
+    try {
+      const folder = DriveApp.getFolderById(id);
+      if (!folder.isTrashed()) {
+        return folder;
+      }
+    } catch (error) {
+      // Folder deleted by hand: create it again below.
+    }
+  }
+  const folder = DriveApp.createFolder(PROVISIONING_LOG_FOLDER);
+  props.setProperty('PROVISIONING_LOG_FOLDER_ID', folder.getId());
+  return folder;
+}
+
+function handleLogUpload(payload) {
+  const serial = normalizeSerial(payload.serial);
+  const outcome = String(payload.outcome || 'UNKNOWN').toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 24) || 'UNKNOWN';
+  const files = Array.isArray(payload.files) ? payload.files : [];
+  if (files.length === 0 || files.length > PROVISIONING_LOG_MAX_FILES) {
+    throw new AppError('Numero di file non valido.');
+  }
+
+  let totalBytes = 0;
+  const blobs = files.map(function (file) {
+    const name = String(file.name || '').replace(/[^A-Za-z0-9._\-]/g, '_').slice(0, 64);
+    if (!/\.(log|txt|json)$/i.test(name)) {
+      throw new AppError('Tipo di file non ammesso.');
+    }
+    const bytes = Utilities.base64Decode(String(file.content || ''));
+    totalBytes += bytes.length;
+    if (totalBytes > PROVISIONING_LOG_MAX_BYTES) {
+      throw new AppError('Log troppo grandi.');
+    }
+    return Utilities.newBlob(bytes, 'text/plain', name);
+  });
+
+  const stamp = Utilities.formatDate(new Date(), 'Europe/Rome', 'yyyy-MM-dd_HHmmss');
+  const folderName = stamp + '_' + serial.replace(/[^A-Z0-9\-]/g, '_') + '_' + outcome;
+  const folder = getProvisioningLogRoot().createFolder(folderName);
+  blobs.forEach(function (blob) {
+    folder.createFile(blob);
+  });
+
+  writeAuditLog('powershell', 'upload_logs', serial, 'FILES:' + blobs.length);
+  return { message: 'Log salvati.', folder: folderName };
+}
+
+// ---- Reading the logs (developer PC, LOG_READER_KEY) ---------------------
+// list_logs: run folders of the last N days, newest first, each with outcome and an automatic
+// triage (ERROR/WARNING lines and known symptoms), so problem runs stand out without downloading.
+// get_logs: every file of one run folder, base64 (bytes kept as uploaded).
+
+const LOG_FOLDER_NAME_PATTERN = /^\d{4}-\d{2}-\d{2}_\d{6}_[A-Za-z0-9_\-]{1,100}$/;
+const LOG_LIST_MAX = 100;
+const LOG_TRIAGE_MAX_LINES = 12;
+
+// Known symptoms: [regex on a log line, short Italian label]
+const LOG_SYMPTOMS = [
+  [/reti visibili: 0/, 'Wi-Fi: nessuna rete trovata nella ricerca'],
+  [/Nessuna rete Wi-Fi con accesso a internet/, 'Wi-Fi: nessuna connessione'],
+  [/Dati non pronti/, 'Database non raggiunto in fase 0/1'],
+  [/FIREWALL\].*(STILL BLOCKED|HTTPS check failed)/, 'Firewall in uscita non riaperto al primo colpo'],
+  [/\[ RESCUE\s*\].*non rimosso/, 'Antivirus dimostrativo non rimosso in automatico'],
+  [/Ricerca vuota: provo/, 'Wi-Fi: ricerca vuota, collegamento tentato lo stesso']
+];
+
+function parseLogFolderName(name) {
+  // <yyyy-MM-dd_HHmmss>_<SERIAL>_<OUTCOME>; OUTCOME may be VMTEST_<X>
+  const parts = name.split('_');
+  const stamp = parts.slice(0, 2).join('_');
+  let outcome = parts.length > 3 ? parts[parts.length - 1] : 'UNKNOWN';
+  let serialEnd = parts.length - 1;
+  if (parts.length > 4 && parts[parts.length - 2] === 'VMTEST') {
+    outcome = 'VMTEST_' + outcome;
+    serialEnd--;
+  }
+  return { stamp: stamp, serial: parts.slice(2, serialEnd).join('_'), outcome: outcome };
+}
+
+function triageLogText(fileName, text, triage) {
+  text.split(/\r?\n/).forEach(function (line) {
+    if (/\[ ERROR\s*\]/.test(line)) {
+      triage.errors++;
+      if (triage.lines.length < LOG_TRIAGE_MAX_LINES) triage.lines.push(fileName + ': ' + line.trim());
+    } else if (/\[ WARNING\s*\]/.test(line)) {
+      triage.warnings++;
+      if (triage.lines.length < LOG_TRIAGE_MAX_LINES) triage.lines.push(fileName + ': ' + line.trim());
+    }
+    LOG_SYMPTOMS.forEach(function (symptom) {
+      if (symptom[0].test(line) && triage.symptoms.indexOf(symptom[1]) === -1) {
+        triage.symptoms.push(symptom[1]);
+      }
+    });
+    const version = line.match(/Versione script: (\S+)/);
+    if (version && triage.versions.indexOf(version[1]) === -1) triage.versions.push(version[1]);
+    const arch = line.match(/Processore: (\S+)|Architettura del processore: (\S+)/);
+    if (arch && !triage.arch) triage.arch = arch[1] || arch[2];
+  });
+}
+
+function handleLogList(payload) {
+  const days = Math.min(Math.max(parseInt(payload.days, 10) || 7, 1), PROVISIONING_LOG_RETENTION_DAYS);
+  const limit = Math.min(Math.max(parseInt(payload.limit, 10) || 30, 1), LOG_LIST_MAX);
+  const serialFilter = String(payload.serial || '').toUpperCase().replace(/[^A-Z0-9_\-]/g, '');
+  const outcomeFilter = String(payload.outcome || '').toUpperCase().replace(/[^A-Z_]/g, '');
+  const withTriage = payload.triage !== false;
+  const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+
+  const found = [];
+  const folders = getProvisioningLogRoot().getFolders();
+  while (folders.hasNext()) {
+    const folder = folders.next();
+    const name = folder.getName();
+    if (folder.getDateCreated() < cutoff || !LOG_FOLDER_NAME_PATTERN.test(name)) continue;
+    const info = parseLogFolderName(name);
+    if (serialFilter && info.serial.indexOf(serialFilter) === -1) continue;
+    if (outcomeFilter && info.outcome.indexOf(outcomeFilter) === -1) continue;
+    found.push({ folder: folder, name: name, info: info });
+  }
+  found.sort(function (a, b) { return a.name < b.name ? 1 : -1; });
+
+  const runs = found.slice(0, limit).map(function (entry) {
+    const run = {
+      folder: entry.name,
+      stamp: entry.info.stamp,
+      serial: entry.info.serial,
+      outcome: entry.info.outcome,
+      files: []
+    };
+    const triage = { errors: 0, warnings: 0, symptoms: [], versions: [], arch: '', lines: [] };
+    const files = entry.folder.getFiles();
+    while (files.hasNext()) {
+      const file = files.next();
+      run.files.push({ name: file.getName(), size: file.getSize() });
+      if (withTriage && /\.log$/i.test(file.getName())) {
+        triageLogText(file.getName(), file.getBlob().getDataAsString(), triage);
+      }
+    }
+    run.files.sort(function (a, b) { return a.name < b.name ? -1 : 1; });
+    if (withTriage) run.triage = triage;
+    return run;
+  });
+
+  writeAuditLog('log_reader', 'list_logs', serialFilter || '-', 'RUNS:' + runs.length);
+  return { total: found.length, days: days, runs: runs };
+}
+
+function handleLogFetch(payload) {
+  const name = String(payload.folder || '');
+  if (!LOG_FOLDER_NAME_PATTERN.test(name)) {
+    throw new AppError('Nome della cartella non valido.');
+  }
+  const matches = getProvisioningLogRoot().getFoldersByName(name);
+  if (!matches.hasNext()) {
+    throw new AppError('Cartella dei log non trovata.');
+  }
+  const folder = matches.next();
+  let totalBytes = 0;
+  const out = [];
+  const files = folder.getFiles();
+  while (files.hasNext()) {
+    const file = files.next();
+    const bytes = file.getBlob().getBytes();
+    totalBytes += bytes.length;
+    if (totalBytes > PROVISIONING_LOG_MAX_BYTES) {
+      throw new AppError('Log troppo grandi.');
+    }
+    out.push({ name: file.getName(), size: bytes.length, content: Utilities.base64Encode(bytes) });
+  }
+  writeAuditLog('log_reader', 'get_logs', parseLogFolderName(name).serial, 'FILES:' + out.length);
+  return { folder: name, files: out };
+}
+
+/** Moves to the Drive trash the log folders older than PROVISIONING_LOG_RETENTION_DAYS. */
+function purgeOldProvisioningLogs() {
+  const cutoff = new Date(Date.now() - PROVISIONING_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+  const folders = getProvisioningLogRoot().getFolders();
+  let removed = 0;
+  while (folders.hasNext()) {
+    const folder = folders.next();
+    if (folder.getDateCreated() < cutoff) {
+      folder.setTrashed(true);
+      removed++;
+    }
+  }
+  writeAuditLog('system', 'log_purge', '-', 'DELETED:' + removed);
+  return removed;
+}
+
+/** Erasure on request: removes every log folder of one serial. */
+function eraseProvisioningLogs(serial) {
+  const tag = '_' + serial.replace(/[^A-Z0-9\-]/g, '_') + '_';
+  const folders = getProvisioningLogRoot().getFolders();
+  let removed = 0;
+  while (folders.hasNext()) {
+    const folder = folders.next();
+    if (folder.getName().indexOf(tag) !== -1) {
+      folder.setTrashed(true);
+      removed++;
+    }
+  }
+  return removed;
 }
 
 /**
@@ -1624,8 +1935,16 @@ function eraseCustomerDataFromMenu() {
     return count;
   });
 
-  writeAuditLog('admin', 'erase_customer_data', serial, 'DELETED:' + deleted);
-  ui.alert(deleted > 0 ? 'Eliminati ' + deleted + ' record.' : 'Nessun record trovato per questo seriale.');
+  let logFolders = 0;
+  try {
+    logFolders = eraseProvisioningLogs(serial);
+  } catch (error) {
+    logFolders = 0;
+  }
+
+  writeAuditLog('admin', 'erase_customer_data', serial, 'DELETED:' + deleted + ' LOGS:' + logFolders);
+  ui.alert((deleted > 0 ? 'Eliminati ' + deleted + ' record.' : 'Nessun record trovato per questo seriale.') +
+    (logFolders > 0 ? '\nCartelle di log eliminate: ' + logFolders + '.' : ''));
 }
 
 

@@ -39,6 +39,7 @@ const ALLOWED_OFFICE_TYPES = ['ms_office', 'libre_office'];
 const ALLOWED_ANTIVIRUS_TYPES = ['unevdi', 'norton', 'mcafee', 'none'];
 
 let isRecordLocked = false;
+let isEditingRecord = false;   // a registered record unlocked with "Modifica i dati"
 let serialLookupCounter = 0;
 let msPollingTimer = null;
 
@@ -82,7 +83,10 @@ Object.assign(DICTIONARY, {
   btnAuthWaiting: 'In attesa...',
   btnAuthImported: 'Account importato',
   btnAuthTimeout: 'Timeout. Riprova.',
-  bannerLocked: 'Impossibile sovrascrivere i dati. Eliminare il record per procedere.',
+  bannerLocked: 'Per correggere i dati premi "Modifica i dati", cambia i campi e premi "Aggiorna dati".',
+  bannerEditing: 'Modifica in corso: correggi i campi e premi "Aggiorna dati". Il seriale non si può cambiare.',
+  btnUpdate: 'Aggiorna dati',
+  alertUpdateError: "Errore durante l'aggiornamento: ",
   bannerRestricted: 'Il record appartiene a un altro negozio: i dati non sono consultabili.'
 });
 
@@ -294,6 +298,8 @@ function createBoldNode(value) {
 
 function lockFormAndPopulate(record, isRestricted) {
   isRecordLocked = true;
+  setEditingMode(false);
+  document.getElementById('btn-edit-record').style.display = isRestricted ? 'none' : '';
   const recordDate = record.timestamp ? new Date(record.timestamp) : null;
   const dateLabel = (recordDate && !isNaN(recordDate.getTime()))
     ? recordDate.toLocaleDateString('it-IT')
@@ -374,9 +380,37 @@ function populateFormFromRecord(record) {
   }
 }
 
+// "Modifica i dati": the registered record stays loaded, its fields become editable and the
+// submit button sends update_record instead of insert_record. The serial is frozen meanwhile,
+// so the correction always goes to the record that is shown. isRecordLocked stays true: no
+// draft with the credentials is written to the browser storage.
+function handleEditRecord() {
+  if (!isRecordLocked) return;
+  setEditingMode(true);
+  document.querySelectorAll('main.form-container input, main.form-container select')
+    .forEach((element) => { element.disabled = (element === elements.pcSerial); });
+  elements.submitBtn.disabled = false;
+  toggleFields();
+  validateForm();
+}
+
+function setEditingMode(enabled) {
+  isEditingRecord = enabled;
+  const editButton = document.getElementById('btn-edit-record');
+  if (editButton) editButton.disabled = enabled;
+  const label = document.getElementById('lbl-btn-submit');
+  if (label) label.textContent = enabled ? DICTIONARY.btnUpdate : DICTIONARY.btnSubmit;
+  const details = elements.existingRecordDetails;
+  if (enabled && details && details.lastChild) {
+    details.lastChild.textContent = DICTIONARY.bannerEditing;
+  }
+}
+
 function unlockForm() {
   const wasLocked = isRecordLocked;
   isRecordLocked = false;
+  setEditingMode(false);
+  document.getElementById('btn-edit-record').style.display = '';
   elements.existingRecordBanner.style.display = 'none';
   document.getElementById('btn-delete-record').disabled = false;
   document.getElementById('btn-arm-restore').disabled = false;
@@ -636,16 +670,18 @@ elements.submitBtn.onclick = async () => {
     windows_update: elements.runUpdates.checked ? 'Yes' : 'No'
   };
 
+  const isUpdate = isEditingRecord;
   try {
-    await postAuthenticated('insert_record', record);
+    const result = await postAuthenticated(isUpdate ? 'update_record' : 'insert_record', record);
     sessionStorage.removeItem(DRAFT_STORAGE_KEY);
     elements.loadingOverlay.classList.remove('active');
-    showAlert(DICTIONARY.alertUploadSuccess, () => { location.reload(); });
+    const message = isUpdate ? ((result && result.message) || DICTIONARY.alertUploadSuccess) : DICTIONARY.alertUploadSuccess;
+    showAlert(message, () => { location.reload(); });
   } catch (error) {
     elements.loadingOverlay.classList.remove('active');
     elements.submitBtn.disabled = false;
     if (!error.isAuthError) {
-      showAlert(DICTIONARY.alertUploadError + error.message);
+      showAlert((isUpdate ? DICTIONARY.alertUpdateError : DICTIONARY.alertUploadError) + error.message);
     }
     validateForm();
   }
