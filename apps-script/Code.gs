@@ -172,7 +172,8 @@ const MSG = {
 const AUTO_GENERATED_SECRETS = [
   'APP_API_KEY',          // web client (GitHub Pages)
   'POWERSHELL_API_KEY',   // PowerShell provisioning
-  'PRINT_DAEMON_KEY',     // print daemon
+  'PRINT_DAEMON_KEY',     // print daemon, legacy key shared by every store (see section 11)
+  'PRINT_DAEMON_MASTER_KEY', // derives the per-store daemon keys; never leaves Script Properties
   'ENCRYPTION_KEY',       // AES key for sheet fields
   'MAC_KEY',              // HMAC key for ciphertext integrity
   'PIN_PEPPER',           // secret pepper for PIN hashes
@@ -757,7 +758,7 @@ function doGet(e) {
 /**
  * POST routes:
  *   - login                              (APP_API_KEY + PIN)
- *   - get_print_jobs, confirm_print_jobs (PRINT_DAEMON_KEY)
+ *   - get_print_jobs, confirm_print_jobs (per-store daemon key, or legacy PRINT_DAEMON_KEY)
  *   - provision_serial, upload_logs      (POWERSHELL_API_KEY)
  *   - list_logs, get_logs                (LOG_READER_KEY, developer PC only)
  *   - everything else                    (valid session token required)
@@ -1295,13 +1296,71 @@ function isJobPrintable(status, serial, cache) {
     !cache.get(printClaimKey(serial));
 }
 
-function handleGetPrintJobs(payload) {
-  if (!isValidKey(payload.daemon_key, 'PRINT_DAEMON_KEY')) {
-    // A daemon with a wrong key retries forever: one row every 10 minutes is enough to notice it
-    writeAuditLogThrottled('get_print_jobs_denied', 600, 'print_daemon', 'get_print_jobs', '-', 'DENIED');
+// ---- Per-store daemon keys ----------------------------------------------
+// Each store has its own key: HMAC-SHA256(PRINT_DAEMON_MASTER_KEY, "store:" + storeId). A key only
+// opens the print queue of its own store, so a config.json copied from one print PC no longer reads
+// the reports of every store. The old key shared by all stores (PRINT_DAEMON_KEY) keeps working until
+// the Script Property PRINT_DAEMON_LEGACY_KEY_ALLOWED is set to "false": move the stores one at a time
+// (menu "Genera chiave demone per negozio"), check AUDIT_LOG for LEGACY_KEY rows, then turn it off.
+
+function getDaemonMasterKey() {
+  const props = PropertiesService.getScriptProperties();
+  let master = props.getProperty('PRINT_DAEMON_MASTER_KEY');
+  if (!master) {
+    master = withScriptLock(function () {
+      const existing = props.getProperty('PRINT_DAEMON_MASTER_KEY');
+      if (existing) return existing;
+      const created = generateRandomSecret();
+      props.setProperty('PRINT_DAEMON_MASTER_KEY', created);
+      return created;
+    });
+  }
+  return master;
+}
+
+function deriveStoreDaemonKey(storeId) {
+  return computeHmacHex('store:' + storeId, getDaemonMasterKey());
+}
+
+function isLegacyDaemonKeyAllowed() {
+  return getSecret('PRINT_DAEMON_LEGACY_KEY_ALLOWED') !== 'false';
+}
+
+/** Checks the daemon key for one store. Returns 'store', 'legacy' or '' (denied). */
+function checkDaemonKey(candidate, storeId) {
+  if (typeof candidate !== 'string' || candidate === '') {
+    return '';
+  }
+  if (constantTimeEquals(candidate, deriveStoreDaemonKey(storeId))) {
+    return 'store';
+  }
+  if (isLegacyDaemonKeyAllowed() && isValidKey(candidate, 'PRINT_DAEMON_KEY')) {
+    // One row per store per day: shows which stores still have to be moved to their own key
+    writeAuditLogThrottled('legacy_daemon_key_' + storeId, 86400, 'print_daemon', 'legacy_key', storeId, 'LEGACY_KEY');
+    return 'legacy';
+  }
+  return '';
+}
+
+/** Validates store and key of a daemon request; throws UNAUTHORIZED on a wrong pair. */
+function requireDaemonAccess(payload, action) {
+  let storeId;
+  try {
+    storeId = normalizeStoreId(payload.store_id);
+  } catch (error) {
+    writeAuditLogThrottled(action + '_denied', 600, 'print_daemon', action, '-', 'DENIED');
     throw new AppError(MSG.UNAUTHORIZED);
   }
-  const storeId = normalizeStoreId(payload.store_id);
+  if (!checkDaemonKey(payload.daemon_key, storeId)) {
+    // A daemon with a wrong key retries forever: one row every 10 minutes is enough to notice it
+    writeAuditLogThrottled(action + '_denied_' + storeId, 600, 'print_daemon', action, storeId, 'DENIED');
+    throw new AppError(MSG.UNAUTHORIZED);
+  }
+  return storeId;
+}
+
+function handleGetPrintJobs(payload) {
+  const storeId = requireDaemonAccess(payload, 'get_print_jobs');
 
   return withScriptLock(function () {
     const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
@@ -1362,11 +1421,7 @@ function handleGetPrintJobs(payload) {
 
 /** Used only when PRINT_REQUIRES_CONFIRMATION is true. */
 function handleConfirmPrintJobs(payload) {
-  if (!isValidKey(payload.daemon_key, 'PRINT_DAEMON_KEY')) {
-    writeAuditLog('print_daemon', 'confirm_print_jobs', '-', 'DENIED');
-    throw new AppError(MSG.UNAUTHORIZED);
-  }
-  const storeId = normalizeStoreId(payload.store_id);
+  const storeId = requireDaemonAccess(payload, 'confirm_print_jobs');
   const serials = Array.isArray(payload.serials) ? payload.serials.slice(0, 200) : [];
   const serialSet = {};
   serials.forEach(function (serial) {
@@ -2083,6 +2138,7 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('AvvioPC Tools')
     .addItem('Genera Hash PIN', 'generatePinHashFromPrompt')
+    .addItem('Genera chiave demone per negozio', 'generateStoreDaemonKeyFromPrompt')
     .addSeparator()
     .addItem('Aggiorna formato cifratura', 'runEncryptionUpgradeFromMenu')
     .addItem('Ruota chiavi di cifratura', 'runKeyRotationFromMenu')
@@ -2090,6 +2146,34 @@ function onOpen() {
     .addItem('Elimina dati cliente (per seriale)', 'eraseCustomerDataFromMenu')
     .addItem('Attiva pulizia automatica dati', 'installRetentionTrigger')
     .addToUi();
+}
+
+/** Menu: shows the print daemon key of one store, to type into its config.json (installer wizard). */
+function generateStoreDaemonKeyFromPrompt() {
+  const ui = SpreadsheetApp.getUi();
+  const answer = ui.prompt(
+    'Chiave demone per negozio',
+    'ID del negozio (lo stesso "store_id" del config.json del demone):',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (answer.getSelectedButton() !== ui.Button.OK) {
+    return;
+  }
+  let storeId;
+  try {
+    storeId = normalizeStoreId(answer.getResponseText());
+  } catch (error) {
+    ui.alert('Errore', 'ID negozio non valido.', ui.ButtonSet.OK);
+    return;
+  }
+  writeAuditLog('admin', 'store_daemon_key_shown', storeId, 'SUCCESS');
+  ui.alert(
+    'Chiave del negozio ' + storeId,
+    'Copia questa chiave nel campo "daemon_key" del demone di stampa del negozio ' + storeId +
+    ' (reinstallando il demone o modificando config.json):\n\n' + deriveStoreDaemonKey(storeId) +
+    '\n\nFunziona solo per questo negozio. Non mandarla in chat o per email: dettala o copiala sul posto.',
+    ui.ButtonSet.OK
+  );
 }
 
 function generatePinHashFromPrompt() {
