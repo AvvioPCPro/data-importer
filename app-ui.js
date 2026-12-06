@@ -414,6 +414,8 @@ function openOperatorModal() {
   const isPwdHidden = localStorage.getItem('hide_pwd_alert') === 'true';
   const isImportHidden = localStorage.getItem('hide_import_alert') === 'true';
   elements.chkEnableAlerts.checked = !(isPwdHidden && isImportHidden);
+  // The pairing code belongs to the store of the logged-in operator: no session, no button
+  document.getElementById('btn-pair-daemon').hidden = !sessionToken;
   elements.operatorModal.classList.add('active');
 }
 
