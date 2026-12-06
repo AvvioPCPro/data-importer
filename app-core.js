@@ -84,6 +84,13 @@ Object.assign(DICTIONARY, {
   btnAuthImported: 'Account importato',
   btnAuthTimeout: 'Timeout. Riprova.',
   bannerLocked: 'Per correggere i dati premi "Modifica i dati", cambia i campi e premi "Aggiorna dati".',
+  // Customer Microsoft passwords are deleted MS_PASSWORD_RETENTION_DAYS after they were saved (Code.gs).
+  msPasswordPurged: 'La password Microsoft del cliente è stata cancellata il ',
+  msPasswordPurgedHint: ' (si conserva solo 30 giorni). Se il cliente te la comunica, inseriscila con "Modifica i dati" prima del ripristino.',
+  confirmArmPurged: '⚠️ PASSWORD MICROSOFT NON PIÙ SALVATA\n\nPer sicurezza la password Microsoft del cliente si cancella dopo 30 giorni.\n\n' +
+    'Se il cliente te la comunica (è stampata sul foglio consegnato con il PC), premi Annulla, poi "Modifica i dati" e inseriscila.\n\n' +
+    'Se prosegui senza, sul PC comparirà un avviso bloccante: servirà la password del cliente, altrimenti si continua solo con l\'account locale.\n\n' +
+    'Preparare il ripristino lo stesso?',
   bannerEditing: 'Modifica in corso: correggi i campi e premi "Aggiorna dati". Il seriale non si può cambiare.',
   btnUpdate: 'Aggiorna dati',
   alertUpdateError: "Errore durante l'aggiornamento: ",
@@ -296,8 +303,11 @@ function createBoldNode(value) {
   return node;
 }
 
+let currentRecordPasswordPurged = false;
+
 function lockFormAndPopulate(record, isRestricted) {
   isRecordLocked = true;
+  currentRecordPasswordPurged = !isRestricted && record.microsoft_password_status === 'purged';
   setEditingMode(false);
   document.getElementById('btn-edit-record').style.display = isRestricted ? 'none' : '';
   const recordDate = record.timestamp ? new Date(record.timestamp) : null;
@@ -315,6 +325,18 @@ function lockFormAndPopulate(record, isRestricted) {
     document.createElement('br'),
     isRestricted ? DICTIONARY.bannerRestricted : DICTIONARY.bannerLocked
   );
+  if (currentRecordPasswordPurged) {
+    const purgedDate = new Date(record.microsoft_password_purged_on);
+    const note = document.createElement('div');
+    note.className = 'purged-password-note';
+    note.append(
+      DICTIONARY.msPasswordPurged,
+      createBoldNode(isNaN(purgedDate.getTime()) ? 'N/D' : purgedDate.toLocaleDateString('it-IT')),
+      DICTIONARY.msPasswordPurgedHint
+    );
+    // Inserted before the last line, which setEditingMode() rewrites.
+    details.insertBefore(note, details.lastChild);
+  }
   elements.existingRecordBanner.style.display = 'block';
 
   if (!isRestricted) {
@@ -409,6 +431,7 @@ function setEditingMode(enabled) {
 function unlockForm() {
   const wasLocked = isRecordLocked;
   isRecordLocked = false;
+  currentRecordPasswordPurged = false;
   setEditingMode(false);
   document.getElementById('btn-edit-record').style.display = '';
   elements.existingRecordBanner.style.display = 'none';
@@ -486,7 +509,9 @@ function handleAntivirusChange() {
 }
 
 function isFormValidCheck() {
-  const hasPassword = elements.msPassword.value.trim() !== '';
+  // Editing a record whose password was purged: the password may stay empty (it stays purged).
+  const hasPassword = elements.msPassword.value.trim() !== '' ||
+    (isEditingRecord && currentRecordPasswordPurged);
   let isValid = sessionToken !== '' &&
     currentOperatorId !== '00000' &&
     elements.pcSerial.value.trim() !== '' &&
@@ -728,6 +753,10 @@ async function handleArmRestore() {
   const serial = elements.pcSerial.value.trim().toUpperCase();
   if (!serial) {
     showAlert(DICTIONARY.alertSerialMissing);
+    return;
+  }
+
+  if (currentRecordPasswordPurged && !confirm(DICTIONARY.confirmArmPurged)) {
     return;
   }
 

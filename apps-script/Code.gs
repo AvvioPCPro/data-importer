@@ -58,11 +58,24 @@ const DATA_COL = {
   WINDOWS_UPDATE: 12,
   PRINT_STATUS: 13,
   ARMED_UNTIL: 14,       // epoch milliseconds; provisioning is allowed only before this instant
-  ARM_ATTEMPTS_LEFT: 15  // deliveries still allowed while the serial is armed
+  ARM_ATTEMPTS_LEFT: 15, // deliveries still allowed while the serial is armed
+  MS_PASSWORD_SET_AT: 16 // epoch milliseconds of the last time the Microsoft password was written
 };
-const DATA_COLUMN_COUNT = 16;
+const DATA_COLUMN_COUNT = 17;
 const DATA_HEADER_ARMED_UNTIL = 'ARMED_UNTIL';
 const DATA_HEADER_ARM_ATTEMPTS = 'ARM_ATTEMPTS_LEFT';
+const DATA_HEADER_MS_PASSWORD_SET_AT = 'MS_PASSWORD_SET_AT';
+
+// Customer Microsoft password retention (decided 2026-12-06): the password is kept
+// MS_PASSWORD_RETENTION_DAYS after it was last written, then the nightly job replaces it with
+// a marker "purged:<ISO date>". The rest of the record stays RETENTION_MONTHS.
+// A PC restored after that gets msa_password_status "purged": the USB stick must show a
+// blocking screen (type the password from the customer, or continue with a local account only).
+// The job runs only when the Script Property MS_PASSWORD_PURGE_ENABLED is "true": turn it on
+// after the USB stick version that handles "purged" is in every store.
+const MS_PASSWORD_RETENTION_DAYS = 30;
+const MS_PASSWORD_PURGED_PREFIX = 'purged:';
+const MS_PASSWORD_STATUS = { PRESENT: 'present', PURGED: 'purged', EMPTY: 'empty' };
 
 // Serial arming: PowerShell can fetch the credentials of a PC only while its
 // serial is armed. Registering a PC arms it; "Prepara ripristino" re-arms it.
@@ -526,6 +539,9 @@ function reencryptAllRecords(rotateKeys) {
     const newColumns = ENCRYPTED_DATA_COLUMNS.map(function (columnIndex) {
       const range = sheet.getRange(2, columnIndex + 1, rowCount, 1);
       const converted = range.getValues().map(function (row) {
+        if (isPurgedPasswordMarker(row[0])) {
+          return [row[0]];   // plain marker, not a secret: kept as it is
+        }
         return [encryptField(decryptField(row[0], currentKeys), targetKeys)];
       });
       return { range: range, values: converted };
@@ -552,6 +568,75 @@ function upgradeEncryptionFormat() {
 
 function rotateEncryptionKeys() {
   return reencryptAllRecords(true);
+}
+
+// ---- Microsoft password retention ----------------------------------------
+
+function isPurgedPasswordMarker(value) {
+  return String(value || '').indexOf(MS_PASSWORD_PURGED_PREFIX) === 0;
+}
+
+/** Returns { value, status, purgedOn } for the Microsoft password of a data row. */
+function readMsPassword(row, keys) {
+  const stored = row[DATA_COL.MS_PASSWORD];
+  if (isPurgedPasswordMarker(stored)) {
+    return {
+      value: '',
+      status: MS_PASSWORD_STATUS.PURGED,
+      purgedOn: String(stored).slice(MS_PASSWORD_PURGED_PREFIX.length)
+    };
+  }
+  const value = decryptField(stored, keys);
+  return { value: value, status: value ? MS_PASSWORD_STATUS.PRESENT : MS_PASSWORD_STATUS.EMPTY, purgedOn: '' };
+}
+
+/** Epoch ms of the last password write; rows older than the column fall back to TIMESTAMP. */
+function getMsPasswordSetAt(row) {
+  const setAt = Number(row[DATA_COL.MS_PASSWORD_SET_AT]);
+  if (setAt > 0) {
+    return setAt;
+  }
+  const created = new Date(row[DATA_COL.TIMESTAMP]).getTime();
+  return isNaN(created) ? 0 : created;
+}
+
+function isMsPasswordPurgeEnabled() {
+  return getSecret('MS_PASSWORD_PURGE_ENABLED') === 'true';
+}
+
+/**
+ * Replaces with a dated marker every Microsoft password written more than
+ * MS_PASSWORD_RETENTION_DAYS ago. Runs from the nightly trigger (purgeExpiredRecords).
+ * The audit log stores only the count, never serials or values.
+ */
+function purgeExpiredMsPasswords() {
+  if (!isMsPasswordPurgeEnabled()) {
+    return 0;
+  }
+  const cutoff = Date.now() - MS_PASSWORD_RETENTION_DAYS * 24 * 3600 * 1000;
+  const marker = MS_PASSWORD_PURGED_PREFIX + Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd');
+
+  const purged = withScriptLock(function () {
+    const sheet = getSheetOrThrow(SHEET_DATA);
+    ensureArmingColumns(sheet);
+    const data = sheet.getDataRange().getValues();
+    let count = 0;
+    for (let i = 1; i < data.length; i++) {
+      const stored = data[i][DATA_COL.MS_PASSWORD];
+      if (!stored || isPurgedPasswordMarker(stored)) {
+        continue;
+      }
+      const setAt = getMsPasswordSetAt(data[i]);
+      if (setAt > 0 && setAt < cutoff) {
+        sheet.getRange(i + 1, DATA_COL.MS_PASSWORD + 1).setValue(marker);
+        count++;
+      }
+    }
+    return count;
+  });
+
+  writeAuditLog('system', 'ms_password_purge', '-', 'PURGED:' + purged);
+  return purged;
 }
 
 
@@ -868,6 +953,7 @@ function handleCheckSerial(payload, session) {
   }
 
   const keys = loadCryptoKeys();
+  const msPassword = readMsPassword(row, keys);
   return {
     exists: true,
     record: {
@@ -882,7 +968,9 @@ function handleCheckSerial(payload, session) {
       antivirus_key: decryptField(row[DATA_COL.ANTIVIRUS_KEY], keys),
       cyber: row[DATA_COL.CYBER],
       microsoft_account: decryptField(row[DATA_COL.MS_ACCOUNT], keys),
-      microsoft_password: decryptField(row[DATA_COL.MS_PASSWORD], keys),
+      microsoft_password: msPassword.value,
+      microsoft_password_status: msPassword.status,
+      microsoft_password_purged_on: msPassword.purgedOn,
       windows_update: row[DATA_COL.WINDOWS_UPDATE],
       armed_until: getArmedUntilIso(row)
     }
@@ -933,7 +1021,8 @@ function handleInsertRecord(payload, session) {
       record.windowsUpdate,
       PRINT_STATUS.PENDING,
       Date.now() + ARM_HOURS_ON_REGISTRATION * 3600 * 1000,
-      ARM_MAX_DELIVERIES
+      ARM_MAX_DELIVERIES,
+      record.msPassword ? Date.now() : ''
     ]);
 
     writeAuditLog(session.operatorId, 'insert_record', record.pcSerial, 'SUCCESS');
@@ -962,8 +1051,12 @@ function handleUpdateRecord(payload, session) {
       throw new AppError('Non hai i permessi per modificare record di altri negozi.');
     }
 
+    ensureArmingColumns(sheet);
     const row = data[rowIndex];
     const keys = loadCryptoKeys();
+    const currentPassword = readMsPassword(row, keys);
+    // A purged password left empty in the form stays purged (marker kept, nothing changed).
+    const keepPurgedMarker = currentPassword.status === MS_PASSWORD_STATUS.PURGED && record.msPassword === '';
     const fields = [
       { col: DATA_COL.LOCAL_ACCOUNT, label: 'account locale', value: record.localAccount, secret: true },
       { col: DATA_COL.OFFICE_SUITE, label: 'office', value: record.officeSuite, secret: false },
@@ -972,12 +1065,19 @@ function handleUpdateRecord(payload, session) {
       { col: DATA_COL.ANTIVIRUS_KEY, label: 'chiave antivirus', value: record.antivirusKey, secret: true },
       { col: DATA_COL.CYBER, label: 'cyber', value: record.cyber, secret: false },
       { col: DATA_COL.MS_ACCOUNT, label: 'account microsoft', value: record.msAccount, secret: true },
-      { col: DATA_COL.MS_PASSWORD, label: 'password microsoft', value: record.msPassword, secret: true },
+      { col: DATA_COL.MS_PASSWORD, label: 'password microsoft', value: record.msPassword, secret: true, msPassword: true },
       { col: DATA_COL.WINDOWS_UPDATE, label: 'windows update', value: record.windowsUpdate, secret: false }
     ];
 
     const changed = [];
     const newValues = fields.map(function (f) {
+      if (f.msPassword) {
+        if (keepPurgedMarker) return row[f.col];
+        if (currentPassword.status === MS_PASSWORD_STATUS.PURGED || currentPassword.value !== f.value) {
+          changed.push(f.label);
+        }
+        return encryptField(f.value);
+      }
       const current = f.secret ? decryptField(row[f.col], keys) : String(row[f.col]);
       if (String(current) !== String(f.value)) changed.push(f.label);
       return f.secret ? encryptField(f.value) : f.value;
@@ -990,6 +1090,10 @@ function handleUpdateRecord(payload, session) {
     // Columns LOCAL_ACCOUNT..WINDOWS_UPDATE are contiguous (4..12)
     sheet.getRange(rowIndex + 1, DATA_COL.LOCAL_ACCOUNT + 1, 1, newValues.length).setValues([newValues]);
     sheet.getRange(rowIndex + 1, DATA_COL.PRINT_STATUS + 1).setValue(PRINT_STATUS.PENDING);
+    if (changed.indexOf('password microsoft') !== -1) {
+      // The 30-day retention restarts from the new password.
+      sheet.getRange(rowIndex + 1, DATA_COL.MS_PASSWORD_SET_AT + 1).setValue(record.msPassword ? Date.now() : '');
+    }
     writeAuditLog(session.operatorId, 'update_record', record.pcSerial, 'SUCCESS: ' + changed.join(', '));
     return { message: 'Dati aggiornati (' + changed.join(', ') + '). Il report corretto è in stampa.' };
   });
@@ -1049,9 +1153,11 @@ function ensureArmingColumns(sheet) {
   if (sheet.getMaxColumns() < DATA_COLUMN_COUNT) {
     sheet.insertColumnsAfter(sheet.getMaxColumns(), DATA_COLUMN_COUNT - sheet.getMaxColumns());
   }
-  const headerCell = sheet.getRange(1, DATA_COL.ARMED_UNTIL + 1, 1, 2);
-  if (String(headerCell.getValues()[0][0]).trim() !== DATA_HEADER_ARMED_UNTIL) {
-    headerCell.setValues([[DATA_HEADER_ARMED_UNTIL, DATA_HEADER_ARM_ATTEMPTS]]);
+  const headerCell = sheet.getRange(1, DATA_COL.ARMED_UNTIL + 1, 1, 3);
+  const headers = headerCell.getValues()[0];
+  if (String(headers[0]).trim() !== DATA_HEADER_ARMED_UNTIL ||
+      String(headers[2]).trim() !== DATA_HEADER_MS_PASSWORD_SET_AT) {
+    headerCell.setValues([[DATA_HEADER_ARMED_UNTIL, DATA_HEADER_ARM_ATTEMPTS, DATA_HEADER_MS_PASSWORD_SET_AT]]);
   }
 }
 
@@ -1088,10 +1194,17 @@ function handleArmRestore(payload, session) {
     sheet.getRange(rowIndex + 1, DATA_COL.ARMED_UNTIL + 1, 1, 2)
       .setValues([[armedUntil, ARM_MAX_DELIVERIES]]);
     writeAuditLog(session.operatorId, 'arm_restore', serial, 'SUCCESS');
+    const passwordPurged = isPurgedPasswordMarker(data[rowIndex][DATA_COL.MS_PASSWORD]);
     return {
       message: 'Ripristino preparato: il PC può ricevere i dati per le prossime ' +
-        ARM_HOURS_ON_RESTORE + ' ore.',
-      armed_until: new Date(armedUntil).toISOString()
+        ARM_HOURS_ON_RESTORE + ' ore.' +
+        (passwordPurged
+          ? '\n\nAttenzione: la password Microsoft del cliente non è più salvata (si cancella dopo ' +
+            MS_PASSWORD_RETENTION_DAYS + ' giorni). Sul PC comparirà un avviso: servirà la password del cliente, ' +
+            'altrimenti si prosegue solo con l\'account locale.'
+          : ''),
+      armed_until: new Date(armedUntil).toISOString(),
+      microsoft_password_status: passwordPurged ? MS_PASSWORD_STATUS.PURGED : ''
     };
   });
 }
@@ -1141,6 +1254,7 @@ function handleProvisioningRequest(rawSerial) {
 
 function buildProvisioningResponse(row) {
   const keys = loadCryptoKeys();
+  const msPassword = readMsPassword(row, keys);
   return {
     match_type: 'exact_match',
     db_serial: String(row[DATA_COL.PC_SERIAL]).trim(),
@@ -1154,7 +1268,11 @@ function buildProvisioningResponse(row) {
     antivirus_key: decryptField(row[DATA_COL.ANTIVIRUS_KEY], keys),
     cyber: row[DATA_COL.CYBER],
     msa_email: decryptField(row[DATA_COL.MS_ACCOUNT], keys),
-    msa_password: decryptField(row[DATA_COL.MS_PASSWORD], keys),
+    msa_password: msPassword.value,
+    // "purged": the password was deleted after MS_PASSWORD_RETENTION_DAYS. The USB stick must
+    // stop with a blocking screen: type the customer's password, or continue with a local account only.
+    msa_password_status: msPassword.status,
+    msa_password_purged_on: msPassword.purgedOn,
     windows_update: row[DATA_COL.WINDOWS_UPDATE]
   };
 }
@@ -1218,7 +1336,8 @@ function handleGetPrintJobs(payload) {
         antivirus_key: decryptField(row[DATA_COL.ANTIVIRUS_KEY], keys),
         cyber: row[DATA_COL.CYBER],
         microsoft_account: decryptField(row[DATA_COL.MS_ACCOUNT], keys),
-        microsoft_password: decryptField(row[DATA_COL.MS_PASSWORD], keys),
+        microsoft_password: readMsPassword(row, keys).value,
+        microsoft_password_purged: isPurgedPasswordMarker(row[DATA_COL.MS_PASSWORD]),
         windows_update: row[DATA_COL.WINDOWS_UPDATE]
       };
       job.compiled_html = renderPrintTemplate(template, buildPrintValues(job, catalog));
@@ -1324,7 +1443,8 @@ function buildPrintValues(job, catalog) {
     LOCAL_ACCOUNT: job.local_account || 'N/D',
     DATA_STAMPA: formatTimestamp(job.timestamp),
     MS_EMAIL: job.microsoft_account || 'N/D',
-    MS_PASSWORD: job.microsoft_password || 'N/D',
+    MS_PASSWORD: job.microsoft_password ||
+      (job.microsoft_password_purged ? 'Cancellata dopo ' + MS_PASSWORD_RETENTION_DAYS + ' giorni' : 'N/D'),
     OPERATOR_ID: job.operator_id || 'N/D',
     STORE_ID: job.store_id || 'N/D'
   };
@@ -1618,6 +1738,13 @@ function purgeExpiredRecords() {
   });
 
   writeAuditLog('system', 'retention_purge', '-', 'DELETED:' + deletedCount);
+
+  // Same nightly trigger: customer Microsoft passwords older than MS_PASSWORD_RETENTION_DAYS
+  try {
+    purgeExpiredMsPasswords();
+  } catch (error) {
+    writeAuditLog('system', 'ms_password_purge', '-', 'ERROR');
+  }
 
   // Same nightly trigger: keeps AUDIT_LOG small
   purgeOldAuditLog();

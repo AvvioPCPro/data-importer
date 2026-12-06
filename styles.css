@@ -818,3 +818,12 @@ select:disabled {
 @keyframes spin {
   to { transform: rotate(360deg); }
 }
+
+/* Customer Microsoft password deleted after 30 days (see Code.gs MS_PASSWORD_RETENTION_DAYS) */
+.purged-password-note {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-left: 4px solid #d97706;
+  background: rgba(217, 119, 6, 0.12);
+  font-size: 0.9em;
+}
