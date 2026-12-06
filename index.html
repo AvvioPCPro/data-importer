@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://script.google.com https://script.googleusercontent.com; object-src 'none'; base-uri 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://script.google.com https://script.googleusercontent.com; object-src 'none'; base-uri 'none'">
   <title>AvvioPC Pro - Dashboard</title>
 
   <link rel="apple-touch-icon" href="icon-app.png">
@@ -12,8 +12,9 @@
   <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@500&display=swap" rel="stylesheet">
   <link href="styles.css" rel="stylesheet">
 
-  <!-- Pin an exact version and add integrity="sha384-..." (or self-host the file). -->
-  <script src="https://unpkg.com/@zxing/library@0.21.3"></script>
+  <!-- Barcode library, served from this repository (no third-party CDN): @zxing/library 0.21.3, umd/index.min.js,
+       verified against the npm tarball integrity sha512-hZHqFe2JyH/ZxviJZosZjV+2s6EDSY0O24R+FQmlWZBZXP9IqMo7S3nb3+2LBWxodJQkSurdQGnqE7KXqrYgow== -->
+  <script src="vendor/zxing/zxing-library-0.21.3.min.js"></script>
 </head>
 <body>
 
@@ -148,6 +149,9 @@
 
       <label class="form-label" id="lbl-ms-password">Password</label>
       <input type="text" id="ms-password" class="standard-input" style="text-transform: none;" autocapitalize="off" autocomplete="off">
+      <div class="form-note" id="note-ms-password-retention" style="margin-top: 6px;">
+        Per sicurezza la password viene cancellata dal database dopo 30 giorni. Resta solo sul foglio stampato per il cliente.
+      </div>
     </div>
 
     <!-- ===================== WINDOWS UPDATE ===================== -->

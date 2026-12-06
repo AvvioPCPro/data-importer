@@ -67,3 +67,12 @@ Su GitHub apri la pull request che ha causato il problema e usa **Revert**: crea
 - Le Proprietà script (chiavi, segreti) non vengono toccate dal deploy.
 - Le impostazioni della web app ("Esegui come", "Chi ha accesso") stanno in `appsscript.json`: tienilo nel repository.
 - Se aggiungi un nuovo file `.gs` o `.html`, mettilo in `apps-script/`.
+
+## Password Microsoft del cliente: cancellata dopo 30 giorni
+
+Decisione del 6 dicembre 2026. La password dell'account Microsoft del cliente resta nel database solo per 30 giorni dall'ultima volta che è stata salvata. Poi la pulizia notturna la sostituisce con `purged:<data>`. Il resto del record resta 24 mesi.
+
+- La cancellazione parte solo quando nelle Proprietà script c'è `MS_PASSWORD_PURGE_ENABLED` = `true`. Attivala solo quando la versione della chiavetta che gestisce la password cancellata è in tutti i negozi.
+- Il provisioning restituisce `msa_password_status`: `present`, `empty` oppure `purged`. Con `purged` la chiavetta mostra un avviso bloccante: il commesso inserisce la password avuta dal cliente oppure prosegue solo con l'account locale.
+- La web app avvisa a "Prepara ripristino" e permette di reinserire la password con "Modifica i dati". Una password reinserita riparte da 30 giorni.
+- La colonna `MS_PASSWORD_SET_AT` del foglio AVVIOPC_DATA registra quando è stata salvata. Si crea da sola.
