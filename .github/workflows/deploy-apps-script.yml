@@ -49,7 +49,7 @@ jobs:
             if [ ! -f "$file" ]; then echo "::error::Missing file: $file (run clasp clone first)"; exit 1; fi
           done
           # Refuse to deploy if a secret value is hard-coded in the source.
-          if grep -nE "setProperty\('(APP_API_KEY|POWERSHELL_API_KEY|PRINT_DAEMON_KEY|ENCRYPTION_KEY|MAC_KEY|PIN_PEPPER|MS_CLIENT_SECRET|VISION_API_KEY)'" apps-script/*.gs; then
+          if grep -nE "setProperty\('(APP_API_KEY|POWERSHELL_API_KEY|PRINT_DAEMON_KEY|PRINT_DAEMON_MASTER_KEY|ENCRYPTION_KEY|MAC_KEY|PIN_PEPPER|MS_CLIENT_SECRET|VISION_API_KEY)'" apps-script/*.gs; then
             echo "::error::Hard-coded secrets found in apps-script/*.gs"; exit 1
           fi
 

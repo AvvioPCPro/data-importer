@@ -76,3 +76,14 @@ Decisione del 6 dicembre 2026. La password dell'account Microsoft del cliente re
 - Il provisioning restituisce `msa_password_status`: `present`, `empty` oppure `purged`. Con `purged` la chiavetta mostra un avviso bloccante: il commesso inserisce la password avuta dal cliente oppure prosegue solo con l'account locale.
 - La web app avvisa a "Prepara ripristino" e permette di reinserire la password con "Modifica i dati". Una password reinserita riparte da 30 giorni.
 - La colonna `MS_PASSWORD_SET_AT` del foglio AVVIOPC_DATA registra quando è stata salvata. Si crea da sola.
+
+## Chiave del demone di stampa: una per negozio
+
+Ogni negozio ha una chiave del demone diversa, che apre solo la propria coda di stampa. Con il `config.json` di un PC di stampa non si leggono più i report degli altri negozi.
+
+- **Modo consigliato: codice di abbinamento.** Un operatore del negozio entra nella web app, apre le impostazioni operatore e tocca **Collega demone di stampa**. Compare un codice di 6 cifre, valido 10 minuti e usabile una sola volta. Sul PC di stampa, nel menu del demone (icona vicino all'orologio) → **Impostazioni**, si scrive il codice in **Codice di abbinamento** e si preme *Salva e Chiudi*. Il demone riceve da solo l'ID del negozio e la sua chiave: la chiave non passa mai da chat, email o telefono. Il negozio è quello dell'operatore che ha generato il codice. Ogni codice creato e ogni abbinamento lasciano una riga in AUDIT_LOG (`daemon_pairing_code`, `pair_daemon`).
+- Un demone appena installato senza chiave apre da solo la finestra delle impostazioni e chiede il codice.
+- In alternativa la chiave di un negozio si legge dal foglio: menu **AvvioPC Tools → Genera chiave demone per negozio**, poi si scrive l'ID del negozio (lo stesso `store_id` del `config.json`), e va nel campo `daemon_key` del demone (procedura guidata di installazione oppure `config.json` e riavvio del demone). Non serve nessuna proprietà da creare a mano: la chiave madre `PRINT_DAEMON_MASTER_KEY` nasce da sola la prima volta.
+- Nel frattempo la vecchia chiave uguale per tutti (`PRINT_DAEMON_KEY`) continua a funzionare. Ogni negozio che la usa ancora lascia una riga `LEGACY_KEY` al giorno in AUDIT_LOG.
+- Quando in AUDIT_LOG non compaiono più righe `LEGACY_KEY` per qualche giorno, aggiungi nelle Proprietà script `PRINT_DAEMON_LEGACY_KEY_ALLOWED` = `false`. Da quel momento la vecchia chiave non apre più nulla.
+- Per cambiare tutte le chiavi dei negozi (per esempio se una è finita in mani sbagliate), cancella `PRINT_DAEMON_MASTER_KEY` dalle Proprietà script: al primo accesso ne nasce una nuova e tutti i demoni vanno aggiornati.

@@ -94,7 +94,12 @@ Object.assign(DICTIONARY, {
   bannerEditing: 'Modifica in corso: correggi i campi e premi "Aggiorna dati". Il seriale non si può cambiare.',
   btnUpdate: 'Aggiorna dati',
   alertUpdateError: "Errore durante l'aggiornamento: ",
-  bannerRestricted: 'Il record appartiene a un altro negozio: i dati non sono consultabili.'
+  bannerRestricted: 'Il record appartiene a un altro negozio: i dati non sono consultabili.',
+  daemonPairingCode: 'Codice di abbinamento per il demone di stampa del negozio {store}:\n\n{code}\n\n' +
+    'Sul PC di stampa apri il menu del demone (icona vicino all\'orologio), "Impostazioni", ' +
+    'e scrivi questo codice in "Codice di abbinamento".\n\n' +
+    'Vale {minutes} minuti e si può usare una sola volta. Non mandarlo in chat.',
+  daemonPairingError: 'Impossibile generare il codice di abbinamento: '
 });
 
 
@@ -853,5 +858,28 @@ function restoreDraft() {
     toggleFields();
   } catch (error) {
     sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+  }
+}
+
+
+// =========================================================================
+// PRINT DAEMON PAIRING
+// =========================================================================
+
+/** Asks the backend for a one-time code that links the store's print daemon to this store. */
+async function requestDaemonPairingCode() {
+  if (!sessionToken) return;
+  closeOperatorModal();
+  elements.loadingOverlay.classList.add('active');
+  try {
+    const result = await postAuthenticated('daemon_pairing_code', {});
+    elements.loadingOverlay.classList.remove('active');
+    showAlert(DICTIONARY.daemonPairingCode
+      .replace('{store}', result.store_id)
+      .replace('{code}', result.code.slice(0, 3) + ' ' + result.code.slice(3))
+      .replace('{minutes}', result.expires_in_minutes));
+  } catch (error) {
+    elements.loadingOverlay.classList.remove('active');
+    if (!error.isAuthError) showAlert(DICTIONARY.daemonPairingError + error.message);
   }
 }

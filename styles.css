@@ -638,6 +638,22 @@ select:disabled {
   letter-spacing: 8px;
 }
 
+.pair-daemon-btn {
+  width: 100%;
+  margin: 5px 0;
+  padding: 12px;
+  background: #fff;
+  border: 1px dashed var(--border-color);
+  border-radius: var(--border-radius);
+  color: var(--text-muted);
+  font-size: 15px;
+  cursor: pointer;
+}
+
+.pair-daemon-btn[hidden] {
+  display: none;
+}
+
 .dialog-actions {
   display: flex;
   gap: 10px;
