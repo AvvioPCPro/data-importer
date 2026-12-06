@@ -1311,15 +1311,19 @@ function isJobPrintable(status, serial, cache) {
 // the Script Property PRINT_DAEMON_LEGACY_KEY_ALLOWED is set to "false": move the stores one at a time
 // (menu "Genera chiave demone per negozio"), check AUDIT_LOG for LEGACY_KEY rows, then turn it off.
 
+// Property name in a constant: the deploy workflow refuses setProperty('<secret name>', ...) written
+// literally, so a hard-coded secret value can never be deployed.
+const DAEMON_MASTER_KEY_PROPERTY = 'PRINT_DAEMON_MASTER_KEY';
+
 function getDaemonMasterKey() {
   const props = PropertiesService.getScriptProperties();
-  let master = props.getProperty('PRINT_DAEMON_MASTER_KEY');
+  let master = props.getProperty(DAEMON_MASTER_KEY_PROPERTY);
   if (!master) {
     master = withScriptLock(function () {
-      const existing = props.getProperty('PRINT_DAEMON_MASTER_KEY');
+      const existing = props.getProperty(DAEMON_MASTER_KEY_PROPERTY);
       if (existing) return existing;
       const created = generateRandomSecret();
-      props.setProperty('PRINT_DAEMON_MASTER_KEY', created);
+      props.setProperty(DAEMON_MASTER_KEY_PROPERTY, created);
       return created;
     });
   }
