@@ -18,8 +18,15 @@
   --text-main: #333333;
   --text-muted: #6c757d;
   --disabled-bg: #e9ecef;
+  --neutral-color: #6c757d;
+  --warning-color: #b45309;
   --border-radius: 8px;
 }
+
+/* Two kinds of buttons in the app:
+   - OPTION buttons (.radio-card, .toggle-card): white with a coloured border when chosen;
+   - COMMAND buttons (everything that does something: OK, Conferma, Crea account,
+     the banner and bottom buttons): solid colour with white text. */
 
 html {
   -webkit-text-size-adjust: 100%;
@@ -39,6 +46,14 @@ body {
   padding-bottom: 40px;
   max-width: 100vw;
   overflow-x: hidden;
+}
+
+/* Form controls do not inherit the page font by default */
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
 }
 
 ::placeholder {
@@ -263,88 +278,56 @@ select:disabled {
   cursor: pointer;
 }
 
-/* Banner shown when the serial is already registered */
+/* Banner shown when the serial is already registered: same card as the
+   other sections, amber accent; its buttons are command buttons (section 5) */
 .existing-banner {
   display: none;
-  background-color: #fff3cd;
-  border: 2px solid #ffecb5;
+  background: #fff;
+  border-left: 5px solid var(--warning-color);
   border-radius: var(--border-radius);
   padding: 15px;
-  text-align: center;
-  color: #856404;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.05);
 }
 
 .existing-banner-title {
-  font-weight: bold;
-  font-size: 18px;
-  margin-bottom: 5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--warning-color);
+  margin-top: 0;
+}
+
+.existing-banner-title svg {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  fill: currentColor;
 }
 
 .existing-banner-details {
-  font-size: 14px;
-  margin-bottom: 15px;
-}
-
-.btn-delete {
-  /* outlined card look, like the option cards of the main screen */
-  background: #fff;
-  color: var(--error-color);
-  border: 2px solid var(--error-color);
-  box-shadow: 0 4px 10px rgba(220, 53, 69, 0.15);
-  padding: 10px 15px;
-  min-height: 50px;
-  border-radius: var(--border-radius);
-  font-weight: 700;
   font-size: 16px;
-  cursor: pointer;
-  width: 100%;
-}
-
-.btn-delete:disabled {
-  opacity: 0.5;
+  line-height: 1.45;
+  color: var(--text-main);
 }
 
 .arming-status {
-  margin: 8px 0;
-  font-size: 14px;
-}
-
-.btn-arm {
-  background: #fff;
-  color: var(--accent-color);
-  border: 2px solid var(--accent-color);
-  box-shadow: 0 4px 10px rgba(0, 123, 255, 0.15);
-  padding: 10px 15px;
-  min-height: 50px;
-  border-radius: var(--border-radius);
-  font-weight: 700;
+  margin: 12px 0 0;
   font-size: 16px;
-  cursor: pointer;
-  width: 100%;
-  margin-bottom: 8px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--header-bg);
 }
 
-.btn-arm:disabled {
-  opacity: 0.5;
+.arming-status:empty {
+  display: none;
 }
 
-.btn-edit {
-  background: #fff;
-  color: var(--accent-color);
-  border: 2px solid var(--accent-color);
-  box-shadow: 0 4px 10px rgba(0, 123, 255, 0.15);
-  padding: 10px 15px;
-  min-height: 50px;
-  border-radius: var(--border-radius);
-  font-weight: 700;
-  font-size: 16px;
-  cursor: pointer;
-  width: 100%;
-  margin-bottom: 8px;
-}
-
-.btn-edit:disabled {
-  opacity: 0.5;
+.banner-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 15px;
+  margin-top: 20px;
 }
 
 /* ---- 4. Option cards (radio / toggle) ---------------------------------- */
@@ -438,29 +421,30 @@ select:disabled {
   box-shadow: none;
 }
 
+/* Command buttons: solid colour, white text */
 .action-card.is-primary,
 .action-card.is-import,
 .action-card.is-success {
-  background: #fff;
+  color: #fff;
   font-weight: 700;
 }
 
 .action-card.is-primary {
-  color: var(--accent-color);
+  background: var(--accent-color);
   border-color: var(--accent-color);
-  box-shadow: 0 4px 10px rgba(0, 123, 255, 0.15);
+  box-shadow: 0 4px 10px rgba(0, 123, 255, 0.3);
 }
 
 .action-card.is-import {
-  color: var(--import-color);
+  background: var(--import-color);
   border-color: var(--import-color);
-  box-shadow: 0 4px 10px rgba(23, 162, 184, 0.15);
+  box-shadow: 0 4px 10px rgba(23, 162, 184, 0.3);
 }
 
 .action-card.is-success {
-  color: var(--success-color);
+  background: var(--success-color);
   border-color: var(--success-color);
-  box-shadow: 0 4px 10px rgba(40, 167, 69, 0.15);
+  box-shadow: 0 4px 10px rgba(40, 167, 69, 0.3);
 }
 
 .submit-container {
@@ -526,6 +510,25 @@ select:disabled {
 }
 
 #delete-btn.is-danger {
+  background: var(--error-color);
+  color: #fff;
+  box-shadow: 0 4px 10px rgba(220, 53, 69, 0.3);
+}
+
+/* Buttons of the "serial already registered" banner */
+.final-action-card.btn-arm {
+  background: var(--accent-color);
+  color: #fff;
+  box-shadow: 0 4px 10px rgba(0, 123, 255, 0.3);
+}
+
+.final-action-card.btn-edit {
+  background: var(--import-color);
+  color: #fff;
+  box-shadow: 0 4px 10px rgba(23, 162, 184, 0.3);
+}
+
+.final-action-card.btn-delete {
   background: var(--error-color);
   color: #fff;
   box-shadow: 0 4px 10px rgba(220, 53, 69, 0.3);
@@ -607,12 +610,12 @@ select:disabled {
 }
 
 .alert-btn {
-  background: #fff;
-  color: var(--accent-color);
+  background: var(--accent-color);
+  color: #fff;
   border: 2px solid var(--accent-color);
-  box-shadow: 0 4px 10px rgba(0, 123, 255, 0.15);
+  box-shadow: 0 4px 10px rgba(0, 123, 255, 0.3);
   width: 100%;
-  font-size: 18px;
+  font-size: 17px;
   padding: 14px;
   min-height: 56px;
   border-radius: var(--border-radius);
@@ -642,11 +645,14 @@ select:disabled {
   width: 100%;
   margin: 5px 0;
   padding: 12px;
-  background: #fff;
-  border: 1px dashed var(--border-color);
+  min-height: 50px;
+  background: var(--import-color);
+  border: none;
   border-radius: var(--border-radius);
-  color: var(--text-muted);
-  font-size: 15px;
+  color: #fff;
+  font-size: 16px;
+  font-weight: bold;
+  box-shadow: 0 4px 10px rgba(23, 162, 184, 0.3);
   cursor: pointer;
 }
 
@@ -673,14 +679,21 @@ select:disabled {
 }
 
 .btn-cancel {
-  color: var(--text-muted);
-  border-color: var(--border-color);
+  background: var(--neutral-color);
+  border-color: var(--neutral-color);
+  color: #fff;
 }
 
 .btn-save {
-  color: var(--accent-color);
+  background: var(--accent-color);
   border-color: var(--accent-color);
-  box-shadow: 0 4px 10px rgba(0, 123, 255, 0.15);
+  color: #fff;
+  box-shadow: 0 4px 10px rgba(0, 123, 255, 0.3);
+}
+
+.dialog-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 
 /* ---- 7. Scanner ---------------------------------------------------------- */
@@ -770,8 +783,8 @@ select:disabled {
 }
 
 #capture-btn {
-  background: #fff;
-  color: var(--accent-color);
+  background: var(--accent-color);
+  color: #fff;
   border: 2px solid var(--accent-color);
   padding: 16px 30px;
   font-size: 18px;
@@ -841,5 +854,7 @@ select:disabled {
   padding: 8px 10px;
   border-left: 4px solid #d97706;
   background: rgba(217, 119, 6, 0.12);
-  font-size: 0.9em;
+  font-size: 15px;
+  line-height: 1.4;
+  border-radius: 4px;
 }

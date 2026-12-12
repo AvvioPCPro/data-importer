@@ -49,18 +49,26 @@
     </div>
 
     <div id="existing-record-banner" class="existing-banner">
-      <div class="existing-banner-title">⚠️ SERIALE GIÀ REGISTRATO</div>
+      <div class="section-title existing-banner-title">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/></svg>
+        Seriale già registrato
+      </div>
       <div class="existing-banner-details" id="existing-record-details"></div>
       <div class="arming-status" id="arming-status"></div>
-      <button type="button" id="btn-arm-restore" class="btn-arm" onclick="handleArmRestore()">
-        🔓 Prepara ripristino
-      </button>
-      <button type="button" id="btn-edit-record" class="btn-edit" onclick="handleEditRecord()">
-        ✏️ Modifica i dati
-      </button>
-      <button type="button" id="btn-delete-record" class="btn-delete" onclick="handleDeleteRecord()">
-        🗑️ Cancella Dati Registrati
-      </button>
+      <div class="banner-actions">
+        <button type="button" id="btn-arm-restore" class="final-action-card btn-arm" onclick="handleArmRestore()">
+          <svg viewBox="0 0 24 24"><path d="M12 17c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm6-9h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6h1.9c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10z"/></svg>
+          <span class="final-action-text">Prepara ripristino</span>
+        </button>
+        <button type="button" id="btn-edit-record" class="final-action-card btn-edit" onclick="handleEditRecord()">
+          <svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>
+          <span class="final-action-text">Modifica i dati</span>
+        </button>
+        <button type="button" id="btn-delete-record" class="final-action-card btn-delete" onclick="handleDeleteRecord()">
+          <svg viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
+          <span class="final-action-text">Cancella dati registrati</span>
+        </button>
+      </div>
     </div>
 
     <!-- ===================== LOCAL ACCOUNT ===================== -->
@@ -233,7 +241,7 @@
 
   <div id="operator-modal" class="fullscreen-modal">
     <div class="operator-dialog">
-      <h3 id="lbl-modal-op-title" style="margin-bottom: 5px;">Impostazioni</h3>
+      <div class="alert-title" id="lbl-modal-op-title" style="margin-bottom: 0;">Impostazioni</div>
 
       <label class="form-label" style="margin-bottom: 2px;">Negozio</label>
       <select id="store-dropdown" class="operator-select" onchange="onStoreSelectionChange()">
