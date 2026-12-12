@@ -304,10 +304,26 @@ select:disabled {
   fill: currentColor;
 }
 
+/* Text centred in the remaining space, like the buttons below (icon on the left) */
+.existing-banner-title-text {
+  flex-grow: 1;
+  text-align: center;
+}
+
 .existing-banner-details {
   font-size: 16px;
   line-height: 1.45;
   color: var(--text-main);
+  text-align: center;
+}
+
+.existing-banner-registered {
+  margin-bottom: 10px;
+}
+
+.existing-banner .purged-password-note {
+  margin: 10px 0;
+  text-align: center;
 }
 
 .arming-status {
@@ -316,6 +332,7 @@ select:disabled {
   font-weight: 600;
   line-height: 1.4;
   color: var(--header-bg);
+  text-align: center;
 }
 
 .arming-status:empty {

@@ -328,13 +328,18 @@ function lockFormAndPopulate(record, isRestricted) {
   // Built with DOM nodes (textContent): server values are never parsed as HTML.
   const details = elements.existingRecordDetails;
   details.textContent = '';
-  details.append(
+  const registeredLine = document.createElement('div');
+  registeredLine.className = 'existing-banner-registered';
+  registeredLine.append(
     'Registrato il ', createBoldNode(dateLabel),
-    " dall'operatore ", createBoldNode(record.operator_id),
-    ' (Negozio: ', String(record.store_id), ').',
     document.createElement('br'),
-    isRestricted ? DICTIONARY.bannerRestricted : DICTIONARY.bannerLocked
+    "dall'operatore ", createBoldNode(record.operator_id),
+    ' del negozio ', createBoldNode(record.store_id)
   );
+  const hintLine = document.createElement('div');
+  hintLine.textContent = isRestricted ? DICTIONARY.bannerRestricted : DICTIONARY.bannerLocked;
+  // The hint must stay the last child: setEditingMode() rewrites it.
+  details.append(registeredLine, hintLine);
   if (currentRecordPasswordPurged) {
     const purgedDate = new Date(record.microsoft_password_purged_on);
     const note = document.createElement('div');
@@ -374,8 +379,10 @@ function showArmingStatus(armedUntilIso) {
   }
   const expiry = armedUntilIso ? new Date(armedUntilIso) : null;
   if (expiry && !isNaN(expiry.getTime())) {
+    // "fino alle 13:30 del 13/12": time first, then date
     label.textContent = DICTIONARY.armingActive +
-      expiry.toLocaleString('it-IT', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) + '.';
+      expiry.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' }) + ' del ' +
+      expiry.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit' }) + '.';
   } else {
     label.textContent = DICTIONARY.armingInactive;
   }
