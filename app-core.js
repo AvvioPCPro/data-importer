@@ -87,7 +87,12 @@ Object.assign(DICTIONARY, {
   // Customer Microsoft passwords are deleted MS_PASSWORD_RETENTION_DAYS after they were saved (Code.gs).
   msPasswordPurged: 'La password Microsoft del cliente è stata cancellata il ',
   msPasswordPurgedHint: ' (si conserva solo 30 giorni). Se il cliente te la comunica, inseriscila con "Modifica i dati" prima del ripristino.',
-  confirmArmPurged: '⚠️ PASSWORD MICROSOFT NON PIÙ SALVATA\n\nPer sicurezza la password Microsoft del cliente si cancella dopo 30 giorni.\n\n' +
+  confirmDeleteTitle: 'Cancellare i dati?',
+  confirmDeleteText: 'Stai per eliminare definitivamente i dati registrati del seriale {serial}.\nL\'operazione non si può annullare.',
+  confirmDeleteButton: 'Cancella',
+  confirmArmPurgedTitle: 'Password Microsoft non più salvata',
+  confirmArmPurgedButton: 'Prepara lo stesso',
+  confirmArmPurged: 'Per sicurezza la password Microsoft del cliente si cancella dopo 30 giorni.\n\n' +
     'Se il cliente te la comunica (è stampata sul foglio consegnato con il PC), premi Annulla, poi "Modifica i dati" e inseriscila.\n\n' +
     'Se prosegui senza, sul PC comparirà un avviso bloccante: servirà la password del cliente, altrimenti si continua solo con l\'account locale.\n\n' +
     'Preparare il ripristino lo stesso?',
@@ -734,10 +739,10 @@ function handleDeleteBySerial() {
 }
 
 async function deleteRecordBySerial(serial) {
-  if (!confirm('⚠️ ATTENZIONE!\n\nStai per eliminare PERMANENTEMENTE il record di ' +
-      serial + '.\nProcedere?')) {
-    return;
-  }
+  const confirmed = await showConfirm(DICTIONARY.confirmDeleteTitle,
+    DICTIONARY.confirmDeleteText.replace('{serial}', serial),
+    { danger: true, confirmLabel: DICTIONARY.confirmDeleteButton });
+  if (!confirmed) return;
 
   elements.loadingOverlay.classList.add('active');
   try {
@@ -761,7 +766,9 @@ async function handleArmRestore() {
     return;
   }
 
-  if (currentRecordPasswordPurged && !confirm(DICTIONARY.confirmArmPurged)) {
+  if (currentRecordPasswordPurged &&
+      !(await showConfirm(DICTIONARY.confirmArmPurgedTitle, DICTIONARY.confirmArmPurged,
+        { confirmLabel: DICTIONARY.confirmArmPurgedButton }))) {
     return;
   }
 

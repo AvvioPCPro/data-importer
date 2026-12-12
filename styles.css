@@ -858,3 +858,25 @@ select:disabled {
   line-height: 1.4;
   border-radius: 4px;
 }
+
+/* Confirmation dialog (showConfirm in app-ui.js), shown above every other modal */
+#custom-confirm-modal {
+  z-index: 1600;
+}
+
+.confirm-dialog {
+  text-align: center;
+}
+
+.confirm-message {
+  font-size: 16px;
+  line-height: 1.4;
+  margin-bottom: 10px;
+}
+
+.btn-danger {
+  background: var(--error-color);
+  color: #fff;
+  border-color: var(--error-color);
+  box-shadow: 0 4px 10px rgba(220, 53, 69, 0.3);
+}

@@ -260,6 +260,61 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+/**
+ * Confirmation dialog with the app's own look, in place of the browser's confirm().
+ * title and msg are plain text ("\n" becomes a line break). Resolves true on confirm.
+ * options.danger: red confirm button (permanent actions such as deleting a record).
+ */
+function showConfirm(title, msg, options = {}) {
+  const modal = getConfirmModal();
+  modal.querySelector('.alert-title').textContent = title;
+  modal.querySelector('.alert-message').innerHTML = escapeHtml(msg).replace(/\n/g, '<br>');
+  const okButton = modal.querySelector('.confirm-ok');
+  const cancelButton = modal.querySelector('.confirm-cancel');
+  okButton.textContent = options.confirmLabel || 'Conferma';
+  cancelButton.textContent = options.cancelLabel || DICTIONARY.btnCancel || 'Annulla';
+  okButton.classList.toggle('btn-danger', Boolean(options.danger));
+  okButton.classList.toggle('btn-save', !options.danger);
+  modal.classList.add('active');
+  return new Promise((resolve) => {
+    const close = (answer) => {
+      modal.classList.remove('active');
+      okButton.onclick = null;
+      cancelButton.onclick = null;
+      resolve(answer);
+    };
+    okButton.onclick = () => close(true);
+    cancelButton.onclick = () => close(false);
+  });
+}
+
+function getConfirmModal() {
+  let modal = document.getElementById('custom-confirm-modal');
+  if (modal) return modal;
+  modal = document.createElement('div');
+  modal.id = 'custom-confirm-modal';
+  modal.className = 'fullscreen-modal';
+  const dialog = document.createElement('div');
+  dialog.className = 'operator-dialog confirm-dialog';
+  const title = document.createElement('div');
+  title.className = 'alert-title';
+  const message = document.createElement('div');
+  message.className = 'alert-message confirm-message';
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const cancelButton = document.createElement('button');
+  cancelButton.type = 'button';
+  cancelButton.className = 'dialog-btn btn-cancel confirm-cancel';
+  const okButton = document.createElement('button');
+  okButton.type = 'button';
+  okButton.className = 'dialog-btn btn-save confirm-ok';
+  actions.append(cancelButton, okButton);
+  dialog.append(title, message, actions);
+  modal.append(dialog);
+  document.body.append(modal);
+  return modal;
+}
+
 function closeCustomAlert() {
   elements.customAlertModal.classList.remove('active');
   if (customAlertCallback) {
