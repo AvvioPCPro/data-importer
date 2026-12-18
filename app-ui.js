@@ -445,7 +445,8 @@ function onStoreSelectionChange() {
     return;
   }
 
-  const fullName = (op) => op.lastName + ' ' + op.firstName;
+  // The server sends the first name and only the initial of the surname ("Mario R.")
+  const fullName = (op) => (String(op.firstName || '') + ' ' + String(op.lastName || '')).trim();
   const storeOperators = operatorDirectory
     .filter((op) => String(op.storeId).trim() === selectedStore)
     .sort((a, b) => fullName(a).toLowerCase().localeCompare(fullName(b).toLowerCase()));

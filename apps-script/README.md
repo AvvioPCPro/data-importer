@@ -87,3 +87,24 @@ Ogni negozio ha una chiave del demone diversa, che apre solo la propria coda di 
 - Nel frattempo la vecchia chiave uguale per tutti (`PRINT_DAEMON_KEY`) continua a funzionare. Ogni negozio che la usa ancora lascia una riga `LEGACY_KEY` al giorno in AUDIT_LOG.
 - Quando in AUDIT_LOG non compaiono più righe `LEGACY_KEY` per qualche giorno, aggiungi nelle Proprietà script `PRINT_DAEMON_LEGACY_KEY_ALLOWED` = `false`. Da quel momento la vecchia chiave non apre più nulla.
 - Per cambiare tutte le chiavi dei negozi (per esempio se una è finita in mani sbagliate), cancella `PRINT_DAEMON_MASTER_KEY` dalle Proprietà script: al primo accesso ne nasce una nuova e tutti i demoni vanno aggiornati.
+
+## Allarmi e limiti contro gli abusi
+
+- **AUDIT_LOG resta 90 giorni** (prima 7). In caso di violazione il Garante va avvisato entro 72 ore e bisogna sapere quali clienti sono coinvolti.
+- **Allarmi su ntfy.** Aggiungi nelle Proprietà script `NTFY_TOPIC` con il nome del tuo argomento ntfy (lo stesso che usi sul PC, solo lettere, cifre, `-` e `_`). Senza questa proprietà non parte nessun allarme. Gli allarmi non contengono dati dei clienti e arrivano al massimo una volta per finestra di tempo:
+  - più di 20 PIN sbagliati in un'ora su tutti gli operatori;
+  - un operatore con 15 PIN sbagliati in 6 ore (il suo accesso resta bloccato fino a 6 ore);
+  - log della chiavetta rifiutati per troppi caricamenti nella giornata.
+- **Elenco operatori nella schermata di accesso:** mostra solo nome e iniziale del cognome ("Mario R."). L'elenco è leggibile da chiunque abbia la chiave pubblica della web app, quindi niente cognomi completi.
+- **Log della chiavetta:** al massimo 50 MB al giorno in tutto, 5 caricamenti al giorno per seriale (la VM di test è esclusa) e 10 al giorno per seriali che non sono nel foglio. Un caricamento rifiutato non ferma mai l'installazione del PC.
+
+## Chiave della chiavetta: una per negozio
+
+La chiave condivisa `POWERSHELL_API_KEY` sta dentro il pacchetto ppkg, che si scarica da un link pubblico. Con quella chiave e il seriale di un PC abilitato si leggono le credenziali del cliente. Per questo ogni chiavetta riceve una chiave del proprio negozio e ottiene solo i PC registrati da quel negozio.
+
+- **Abbinamento:** un operatore tocca **Collega demone di stampa o chiavetta** nelle impostazioni operatore della web app e scrive il codice di 6 cifre in AvvioPC Pro USB Maker quando lo chiede. Il creatore della chiavetta scambia il codice (`pair_stick`) con ID del negozio e chiave, e li scrive in `AvvioPC_Negozio.ini` nella radice della chiavetta. Ogni abbinamento lascia una riga `pair_stick` in AUDIT_LOG.
+- **Sul PC:** la fase 0 cerca `AvvioPC_Negozio.ini` sulle chiavette collegate e lo copia in `C:\ProgramData\AvvioPC\`, dove lo trovano le fasi successive. La pulizia finale lo cancella con il resto della cartella.
+- **Consegna solo al proprio negozio:** se la chiavetta di un negozio chiede un PC registrato da un altro negozio, il backend risponde come per un seriale sconosciuto, scrive `STORE_MISMATCH` in AUDIT_LOG e manda un allarme ntfy (se `NTFY_TOPIC` c'è). Un PC portato da un negozio all'altro va registrato di nuovo o preparato con la chiavetta del negozio che l'ha registrato.
+- **Periodo di passaggio:** la vecchia chiave continua a funzionare. Ogni giorno in cui viene usata compare una riga `LEGACY_KEY` (azioni `provisioning` e `upload_logs`). Quando tutte le chiavette sono rifatte con il nuovo USB Maker e non compaiono più righe `LEGACY_KEY` per qualche giorno, aggiungi nelle Proprietà script `POWERSHELL_LEGACY_KEY_ALLOWED` = `false`. Poi cambia comunque `POWERSHELL_API_KEY`.
+- **A mano** (VM di test, chiavetta fatta senza USB Maker): menu **AvvioPC Tools → Genera chiave chiavetta per negozio**.
+- **Revoca:** cancellare `STICK_MASTER_KEY` dalle Proprietà script invalida le chiavi di tutte le chiavette; ne nasce una nuova al primo uso e le chiavette vanno riabbinate.

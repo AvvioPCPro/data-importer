@@ -100,9 +100,10 @@ Object.assign(DICTIONARY, {
   btnUpdate: 'Aggiorna dati',
   alertUpdateError: "Errore durante l'aggiornamento: ",
   bannerRestricted: 'Il record appartiene a un altro negozio: i dati non sono consultabili.',
-  daemonPairingCode: 'Codice di abbinamento per il demone di stampa del negozio {store}:\n\n{code}\n\n' +
-    'Sul PC di stampa apri il menu del demone (icona vicino all\'orologio), "Impostazioni", ' +
-    'e scrivi questo codice in "Codice di abbinamento".\n\n' +
+  daemonPairingCode: 'Codice di abbinamento del negozio {store}:\n\n{code}\n\n' +
+    'Demone di stampa: sul PC di stampa apri il menu del demone (icona vicino all\'orologio), "Impostazioni", ' +
+    'e scrivi questo codice in "Codice di abbinamento".\n' +
+    'Chiavetta: scrivilo in AvvioPC Pro USB Maker quando lo chiede.\n\n' +
     'Vale {minutes} minuti e si può usare una sola volta. Non mandarlo in chat.',
   daemonPairingError: 'Impossibile generare il codice di abbinamento: '
 });

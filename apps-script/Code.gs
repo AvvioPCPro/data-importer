@@ -120,8 +120,9 @@ const SESSION_TTL_SECONDS = 21600;      // CacheService hard limit: 6 hours
 // Customer records are kept this long (re-provisioning, license recovery),
 // then deleted by purgeExpiredRecords().
 const RETENTION_MONTHS = 24;
-// AUDIT_LOG rows are kept this many days: it only serves recent troubleshooting.
-const AUDIT_LOG_RETENTION_DAYS = 7;
+// AUDIT_LOG rows are kept this many days. 90 days, not less: after a data breach the Garante must be told
+// within 72 hours which customers were involved, and an access found weeks later must still leave a trace.
+const AUDIT_LOG_RETENTION_DAYS = 90;
 // Provisioning logs uploaded by the PCs (Drive folder PROVISIONING_LOG_FOLDER) are kept this many days.
 const PROVISIONING_LOG_RETENTION_DAYS = 90;
 const PROVISIONING_LOG_FOLDER = 'AvvioPC_Logs';
@@ -129,6 +130,17 @@ const PROVISIONING_LOG_MAX_FILES = 20;
 const PROVISIONING_LOG_MAX_BYTES = 2 * 1024 * 1024;   // per upload, decoded
 const LOGIN_MAX_FAILURES = 5;
 const LOGIN_LOCKOUT_SECONDS = 900;      // 15 minutes
+// Second, longer lock: an attacker who waits out the 15-minute lock gets at most this many tries per 6 hours
+const LOGIN_LONG_MAX_FAILURES = 15;
+const LOGIN_LONG_WINDOW_SECONDS = 21600; // 6 hours (CacheService maximum)
+// Wrong PINs of all operators together in one hour that trigger an alert to the developer (ntfy)
+const LOGIN_ALERT_FAILURES_PER_HOUR = 20;
+// Provisioning log uploads (POWERSHELL_API_KEY ships on every USB stick, so these caps bound what a lost
+// stick can do to the Drive quota): bytes per day in total, uploads per serial per day, and uploads per day
+// for serials not in AVVIOPC_DATA (a PC whose registration was forgotten still gets its logs analysed).
+const PROVISIONING_LOG_DAILY_MAX_BYTES = 50 * 1024 * 1024;
+const PROVISIONING_LOG_MAX_UPLOADS_PER_SERIAL = 5;
+const PROVISIONING_LOG_MAX_UNKNOWN_UPLOADS = 10;
 const LOCK_TIMEOUT_MS = 10000;
 const MAX_REQUEST_BODY_LENGTH = 5000000;
 
@@ -174,6 +186,7 @@ const AUTO_GENERATED_SECRETS = [
   'POWERSHELL_API_KEY',   // PowerShell provisioning
   'PRINT_DAEMON_KEY',     // print daemon, legacy key shared by every store (see section 11)
   'PRINT_DAEMON_MASTER_KEY', // derives the per-store daemon keys; never leaves Script Properties
+  'STICK_MASTER_KEY',     // derives the per-store USB stick keys; never leaves Script Properties
   'ENCRYPTION_KEY',       // AES key for sheet fields
   'MAC_KEY',              // HMAC key for ciphertext integrity
   'PIN_PEPPER',           // secret pepper for PIN hashes
@@ -433,6 +446,43 @@ function writeAuditLogThrottled(throttleKey, ttlSeconds, actor, action, target, 
   }
   cache.put(cacheKey, '1', ttlSeconds);
   writeAuditLog(actor, action, target, outcome);
+}
+
+// ---- Security alerts ----------------------------------------------------
+// Push notification to the developer through ntfy (https://ntfy.sh), the same service Prince already
+// uses. Optional: without the Script Property NTFY_TOPIC nothing is sent. Uses UrlFetchApp, already
+// authorized for the other calls, so no new permission is needed. The same alert is sent at most once
+// per throttle window. Never contains customer data. Never breaks the request.
+function sendSecurityAlert(throttleKey, ttlSeconds, message) {
+  try {
+    const topic = PropertiesService.getScriptProperties().getProperty('NTFY_TOPIC');
+    if (!topic || !/^[A-Za-z0-9_\-]{1,64}$/.test(topic)) {
+      return;
+    }
+    const cache = CacheService.getScriptCache();
+    const cacheKey = 'alert_throttle:' + throttleKey;
+    if (cache.get(cacheKey)) {
+      return;
+    }
+    cache.put(cacheKey, '1', ttlSeconds);
+    UrlFetchApp.fetch('https://ntfy.sh/' + topic, {
+      method: 'post',
+      muteHttpExceptions: true,
+      headers: { Title: 'AvvioPC Pro: allarme sicurezza', Priority: 'high', Tags: 'warning' },
+      payload: String(message).slice(0, 500)
+    });
+    writeAuditLog('system', 'security_alert', throttleKey, 'SENT');
+  } catch (error) {
+    console.error('Security alert failure: ' + error);
+  }
+}
+
+// Approximate counter in the script cache (no locking, like enforceRateLimit). Returns the new value.
+function incrementCacheCounter(key, ttlSeconds) {
+  const cache = CacheService.getScriptCache();
+  const value = parseInt(cache.get(key) || '0', 10) + 1;
+  cache.put(key, String(value), ttlSeconds);
+  return value;
 }
 
 function hashPin(pin, operatorId) {
@@ -760,7 +810,8 @@ function doGet(e) {
  *   - login                              (APP_API_KEY + PIN)
  *   - get_print_jobs, confirm_print_jobs (per-store daemon key, or legacy PRINT_DAEMON_KEY)
  *   - pair_daemon                        (one-time pairing code made by a logged-in operator)
- *   - provision_serial, upload_logs      (POWERSHELL_API_KEY)
+ *   - provision_serial, upload_logs      (per-store stick key, or legacy POWERSHELL_API_KEY)
+ *   - pair_stick                         (one-time pairing code made by a logged-in operator)
  *   - list_logs, get_logs                (LOG_READER_KEY, developer PC only)
  *   - everything else                    (valid session token required)
  * A request without "action" is treated as insert_record (legacy clients).
@@ -790,19 +841,18 @@ function doPost(e) {
     }
     if (action === 'provision_serial') {
       enforceRateLimit('provisioning', 120, 60);
-      if (!isValidKey(payload.api_key, 'POWERSHELL_API_KEY')) {
-        writeAuditLog('powershell', 'provisioning', '-', 'DENIED');
-        throw new AppError(MSG.UNAUTHORIZED);
-      }
-      return successResponse(handleProvisioningRequest(payload.serial));
+      const stick = requireStickAccess(payload, 'provisioning');
+      return successResponse(handleProvisioningRequest(payload.serial, stick.storeId));
     }
     if (action === 'upload_logs') {
       enforceRateLimit('log_upload', 60, 60);
-      if (!isValidKey(payload.api_key, 'POWERSHELL_API_KEY')) {
-        writeAuditLog('powershell', 'upload_logs', '-', 'DENIED');
-        throw new AppError(MSG.UNAUTHORIZED);
-      }
+      requireStickAccess(payload, 'upload_logs');
       return successResponse(handleLogUpload(payload));
+    }
+    if (action === 'pair_stick') {
+      // Same codes as pair_daemon (6 digits, 10 minutes, single use), same limit
+      enforceRateLimit('daemon_pair', 5, 60);
+      return successResponse(handlePairStick(payload));
     }
     // Reading the logs uses its own key: POWERSHELL_API_KEY ships on every USB stick.
     if (action === 'list_logs' || action === 'get_logs') {
@@ -867,7 +917,12 @@ function handleLogin(payload) {
 
   const cache = CacheService.getScriptCache();
   const failKey = 'login_fail_' + operatorId;
+  const longFailKey = 'login_fail_long_' + operatorId;
   const failCount = parseInt(cache.get(failKey) || '0', 10);
+  if (parseInt(cache.get(longFailKey) || '0', 10) >= LOGIN_LONG_MAX_FAILURES) {
+    writeAuditLog(operatorId, 'login', '-', 'LOCKED_OUT_LONG');
+    throw new AppError('Troppi tentativi falliti. Account bloccato per alcune ore: chiedi al referente di AvvioPC.');
+  }
   if (failCount >= LOGIN_MAX_FAILURES) {
     writeAuditLog(operatorId, 'login', '-', 'LOCKED_OUT');
     throw new AppError('Troppi tentativi falliti. Account bloccato per 15 minuti.');
@@ -892,11 +947,22 @@ function handleLogin(payload) {
 
   if (!isValid) {
     cache.put(failKey, String(failCount + 1), LOGIN_LOCKOUT_SECONDS);
+    const longFailures = incrementCacheCounter(longFailKey, LOGIN_LONG_WINDOW_SECONDS);
     writeAuditLog(operatorId, 'login', '-', 'FAILED');
+    if (longFailures === LOGIN_LONG_MAX_FAILURES) {
+      sendSecurityAlert('login_long_lock_' + operatorId, LOGIN_LONG_WINDOW_SECONDS,
+        'Operatore ' + operatorId + ': ' + LOGIN_LONG_MAX_FAILURES + ' PIN sbagliati in 6 ore, account bloccato per alcune ore. Controlla AUDIT_LOG.');
+    }
+    const hourKey = 'login_fail_hour_' + Utilities.formatDate(new Date(), TIMEZONE, 'yyyyMMddHH');
+    if (incrementCacheCounter(hourKey, 3600) >= LOGIN_ALERT_FAILURES_PER_HOUR) {
+      sendSecurityAlert('login_failures_hour', 3600,
+        'Più di ' + LOGIN_ALERT_FAILURES_PER_HOUR + ' PIN sbagliati nell\'ultima ora su tutti gli operatori: possibile tentativo di accesso. Controlla AUDIT_LOG.');
+    }
     throw new AppError(MSG.INVALID_CREDENTIALS);
   }
 
   cache.remove(failKey);
+  cache.remove(longFailKey);
   const storeId = String(operatorRow[OPERATOR_COL.STORE_ID]).trim();
   const token = createSession(operatorId, storeId);
   writeAuditLog(operatorId, 'login', storeId, 'SUCCESS');
@@ -909,11 +975,13 @@ function handleGetOperators() {
   for (let i = 1; i < rows.length; i++) {
     const isActive = String(rows[i][OPERATOR_COL.STATUS]).trim().toUpperCase() === 'ACTIVE';
     if (isActive && rows[i][OPERATOR_COL.ID] !== '') {
-      // The PIN hash is never returned.
+      // This list is public (APP_API_KEY is in the web app source): only first name and the initial
+      // of the surname, enough for colleagues to find themselves in the login menu. The PIN hash is never returned.
+      const lastName = String(rows[i][OPERATOR_COL.LAST_NAME] || '').trim();
       operators.push({
         id: rows[i][OPERATOR_COL.ID],
-        firstName: rows[i][OPERATOR_COL.FIRST_NAME],
-        lastName: rows[i][OPERATOR_COL.LAST_NAME],
+        firstName: String(rows[i][OPERATOR_COL.FIRST_NAME] || '').trim(),
+        lastName: lastName ? lastName.charAt(0).toUpperCase() + '.' : '',
         storeId: rows[i][OPERATOR_COL.STORE_ID]
       });
     }
@@ -1225,7 +1293,8 @@ function handleArmRestore(payload, session) {
 // Exact serial match only: partial matches could hand the credentials of
 // one PC to a different machine.
 
-function handleProvisioningRequest(rawSerial) {
+// stickStoreId: store of the per-store stick key, or null for the legacy shared key.
+function handleProvisioningRequest(rawSerial, stickStoreId) {
   const serial = normalizeSerial(rawSerial);
 
   // The lock makes "check armed + consume one delivery" atomic.
@@ -1241,6 +1310,15 @@ function handleProvisioningRequest(rawSerial) {
     }
 
     const row = data[rowIndex];
+    // A store's stick only receives the PCs registered by that store. Checked before the arming state and
+    // answered like an unknown serial: a stick of another store learns nothing and consumes no delivery.
+    if (stickStoreId && String(row[DATA_COL.STORE_ID]).trim() !== stickStoreId) {
+      writeAuditLog('powershell', 'provisioning', serial, 'STORE_MISMATCH (stick ' + stickStoreId + ')');
+      sendSecurityAlert('stick_store_mismatch_' + stickStoreId, 3600,
+        'La chiavetta del negozio ' + stickStoreId + ' ha chiesto i dati di un PC registrato da un altro negozio. ' +
+        'Se nessuno ha portato un PC da un negozio all\'altro, controlla AUDIT_LOG.');
+      return { status: 'not_found' };
+    }
     if (TEST_VM_SERIALS.indexOf(serial) !== -1) {
       writeAuditLog('powershell', 'provisioning', serial, 'SUCCESS (test VM, arming bypassed)');
       return buildProvisioningResponse(row);
@@ -1371,6 +1449,67 @@ function requireDaemonAccess(payload, action) {
   return storeId;
 }
 
+// ---- Per-store USB stick keys -------------------------------------------
+// Same scheme as the daemon: each store's stick has its own key, HMAC-SHA256(STICK_MASTER_KEY,
+// "stick:" + storeId), obtained once with a pairing code when the stick is made (AvvioPC Pro USB Maker)
+// and written on the stick, never inside the public package. With it a stick only receives the PCs of its
+// own store. The old key shared by every stick (POWERSHELL_API_KEY, inside the package) keeps working until
+// the Script Property POWERSHELL_LEGACY_KEY_ALLOWED is set to "false": check AUDIT_LOG for LEGACY_KEY rows
+// of action "provisioning" first. Deleting STICK_MASTER_KEY revokes every stick at once.
+
+const STICK_MASTER_KEY_PROPERTY = 'STICK_MASTER_KEY';
+
+function getStickMasterKey() {
+  const props = PropertiesService.getScriptProperties();
+  let master = props.getProperty(STICK_MASTER_KEY_PROPERTY);
+  if (!master) {
+    master = withScriptLock(function () {
+      const existing = props.getProperty(STICK_MASTER_KEY_PROPERTY);
+      if (existing) return existing;
+      const created = generateRandomSecret();
+      props.setProperty(STICK_MASTER_KEY_PROPERTY, created);
+      return created;
+    });
+  }
+  return master;
+}
+
+function deriveStoreStickKey(storeId) {
+  return computeHmacHex('stick:' + storeId, getStickMasterKey());
+}
+
+function isLegacyStickKeyAllowed() {
+  return getSecret('POWERSHELL_LEGACY_KEY_ALLOWED') !== 'false';
+}
+
+/**
+ * Checks the key of a USB stick request. Returns { storeId } for a per-store key, { storeId: null } for
+ * the legacy shared key; throws UNAUTHORIZED otherwise.
+ */
+function requireStickAccess(payload, action) {
+  if (payload.stick_key !== undefined && payload.stick_key !== null && payload.stick_key !== '') {
+    let storeId = '';
+    try {
+      storeId = normalizeStoreId(payload.store_id);
+    } catch (error) {
+      storeId = '';
+    }
+    if (storeId && typeof payload.stick_key === 'string' &&
+        constantTimeEquals(payload.stick_key, deriveStoreStickKey(storeId))) {
+      return { storeId: storeId };
+    }
+    writeAuditLogThrottled(action + '_stick_denied_' + (storeId || '-'), 600, 'powershell', action, storeId || '-', 'DENIED');
+    throw new AppError(MSG.UNAUTHORIZED);
+  }
+  if (isLegacyStickKeyAllowed() && isValidKey(payload.api_key, 'POWERSHELL_API_KEY')) {
+    // One row per action per day: shows that sticks without a store key are still around
+    writeAuditLogThrottled('legacy_stick_key_' + action, 86400, 'powershell', action, '-', 'LEGACY_KEY');
+    return { storeId: null };
+  }
+  writeAuditLog('powershell', action, '-', 'DENIED');
+  throw new AppError(MSG.UNAUTHORIZED);
+}
+
 // ---- Pairing a print daemon with a one-time code ------------------------
 // A logged-in operator asks the web app for a code (6 digits, valid 10 minutes, usable once) and types
 // it into the daemon settings on the store PC. The daemon swaps it for its store ID and store key, so
@@ -1423,6 +1562,18 @@ function handleDaemonPairingCode(session) {
 }
 
 function handlePairDaemon(payload) {
+  const entry = consumePairingCode(payload, 'print_daemon', 'pair_daemon');
+  return { store_id: entry.storeId, daemon_key: deriveStoreDaemonKey(entry.storeId) };
+}
+
+// The same one-time codes pair the store's USB stick (AvvioPC Pro USB Maker asks for one).
+function handlePairStick(payload) {
+  const entry = consumePairingCode(payload, 'usb_maker', 'pair_stick');
+  return { store_id: entry.storeId, stick_key: deriveStoreStickKey(entry.storeId) };
+}
+
+/** Validates and uses up a pairing code. Returns { storeId, operatorId } of the operator who made it. */
+function consumePairingCode(payload, actor, action) {
   const code = String(payload.code === undefined || payload.code === null ? '' : payload.code)
     .replace(/\s/g, '');
   if (!DAEMON_PAIRING_CODE_PATTERN.test(code)) {
@@ -1433,7 +1584,7 @@ function handlePairDaemon(payload) {
     const cache = CacheService.getScriptCache();
     const raw = cache.get(daemonPairingCacheKey(code));
     if (!raw) {
-      writeAuditLogThrottled('pair_daemon_failed', 600, 'print_daemon', 'pair_daemon', '-', 'FAILED');
+      writeAuditLogThrottled(action + '_failed', 600, actor, action, '-', 'FAILED');
       throw new AppError('Codice di abbinamento non valido o scaduto. Generane uno nuovo dalla web app.');
     }
     // Used once: removed before anything else can read it
@@ -1449,8 +1600,8 @@ function handlePairDaemon(payload) {
     if (cache.get('daemon_pair_op_' + entry.operatorId) === code) {
       cache.remove('daemon_pair_op_' + entry.operatorId);
     }
-    writeAuditLog(entry.operatorId, 'pair_daemon', storeId, 'PAIRED');
-    return { store_id: storeId, daemon_key: deriveStoreDaemonKey(storeId) };
+    writeAuditLog(entry.operatorId, action, storeId, 'PAIRED');
+    return { storeId: storeId, operatorId: entry.operatorId };
   });
 }
 
@@ -1904,10 +2055,69 @@ function purgeExpiredRecords() {
   } catch (error) {
     writeAuditLog('system', 'log_purge', '-', 'ERROR');
   }
+  try {
+    purgeOldLogQuotaCounters();
+  } catch (error) {
+    writeAuditLog('system', 'log_quota_purge', '-', 'ERROR');
+  }
   return deletedCount;
 }
 
 // ---- Provisioning logs on Drive -----------------------------------------
+
+// Daily caps on log uploads (see PROVISIONING_LOG_DAILY_MAX_BYTES). Counters live in Script Properties,
+// one key per day, under the script lock; keys of past days are removed by the nightly job.
+function reserveLogUploadQuota(serial, bytes) {
+  const day = Utilities.formatDate(new Date(), TIMEZONE, 'yyyyMMdd');
+  const data = getSheetOrThrow(SHEET_DATA).getDataRange().getValues();
+  const isKnown = findRecordRow(data, serial) !== -1 || TEST_VM_SERIALS.indexOf(serial) !== -1;
+
+  withScriptLock(function () {
+    const props = PropertiesService.getScriptProperties();
+    const bytesKey = 'logq_' + day + '_bytes';
+    const serialKey = 'logq_' + day + '_s_' + computeHmacHex(serial, 'log-quota').slice(0, 16);
+    const unknownKey = 'logq_' + day + '_unknown';
+    const usedBytes = parseInt(props.getProperty(bytesKey) || '0', 10);
+    const serialUploads = parseInt(props.getProperty(serialKey) || '0', 10);
+    const unknownUploads = parseInt(props.getProperty(unknownKey) || '0', 10);
+
+    let refusal = null;
+    if (usedBytes + bytes > PROVISIONING_LOG_DAILY_MAX_BYTES) {
+      refusal = 'DAILY_BYTES';
+    } else if (serialUploads >= PROVISIONING_LOG_MAX_UPLOADS_PER_SERIAL && TEST_VM_SERIALS.indexOf(serial) === -1) {
+      refusal = 'SERIAL_UPLOADS';
+    } else if (!isKnown && unknownUploads >= PROVISIONING_LOG_MAX_UNKNOWN_UPLOADS) {
+      refusal = 'UNKNOWN_UPLOADS';
+    }
+    if (refusal) {
+      writeAuditLogThrottled('log_quota_' + refusal, 3600, 'powershell', 'upload_logs', serial, 'QUOTA:' + refusal);
+      if (refusal !== 'SERIAL_UPLOADS') {
+        sendSecurityAlert('log_quota_' + refusal, 21600,
+          'Caricamento dei log rifiutato (' + refusal + '): troppi log oggi. Se non è un giorno di molte installazioni, la chiave della chiavetta può essere in mano a qualcun altro.');
+      }
+      throw new AppError('Limite giornaliero dei log raggiunto.');
+    }
+
+    const update = {};
+    update[bytesKey] = String(usedBytes + bytes);
+    update[serialKey] = String(serialUploads + 1);
+    if (!isKnown) {
+      update[unknownKey] = String(unknownUploads + 1);
+    }
+    props.setProperties(update);
+  });
+}
+
+// Removes the log quota counters of past days (called by the nightly job).
+function purgeOldLogQuotaCounters() {
+  const today = 'logq_' + Utilities.formatDate(new Date(), TIMEZONE, 'yyyyMMdd') + '_';
+  const props = PropertiesService.getScriptProperties();
+  Object.keys(props.getProperties()).forEach(function (key) {
+    if (key.indexOf('logq_') === 0 && key.indexOf(today) !== 0) {
+      props.deleteProperty(key);
+    }
+  });
+}
 // Phase 3 of every PC uploads its (already sanitized) logs at the end, so problem machines
 // can be analysed later without a USB stick. One subfolder per run:
 //   AvvioPC_Logs/<yyyy-MM-dd_HHmmss>_<SERIAL>_<OUTCOME>/phaseN.log
@@ -1951,6 +2161,8 @@ function handleLogUpload(payload) {
     }
     return Utilities.newBlob(bytes, 'text/plain', name);
   });
+
+  reserveLogUploadQuota(serial, totalBytes);
 
   const stamp = Utilities.formatDate(new Date(), 'Europe/Rome', 'yyyy-MM-dd_HHmmss');
   const folderName = stamp + '_' + serial.replace(/[^A-Z0-9\-]/g, '_') + '_' + outcome;
@@ -2234,6 +2446,7 @@ function onOpen() {
     .createMenu('AvvioPC Tools')
     .addItem('Genera Hash PIN', 'generatePinHashFromPrompt')
     .addItem('Genera chiave demone per negozio', 'generateStoreDaemonKeyFromPrompt')
+    .addItem('Genera chiave chiavetta per negozio', 'generateStoreStickKeyFromPrompt')
     .addSeparator()
     .addItem('Aggiorna formato cifratura', 'runEncryptionUpgradeFromMenu')
     .addItem('Ruota chiavi di cifratura', 'runKeyRotationFromMenu')
@@ -2267,6 +2480,30 @@ function generateStoreDaemonKeyFromPrompt() {
     'Copia questa chiave nel campo "daemon_key" del demone di stampa del negozio ' + storeId +
     ' (reinstallando il demone o modificando config.json):\n\n' + deriveStoreDaemonKey(storeId) +
     '\n\nFunziona solo per questo negozio. Non mandarla in chat o per email: dettala o copiala sul posto.',
+    ui.ButtonSet.OK
+  );
+}
+
+// For a test ppkg or a stick made by hand: the key goes in AvvioPC_Negozio.ini on the stick root.
+function generateStoreStickKeyFromPrompt() {
+  const ui = SpreadsheetApp.getUi();
+  const answer = ui.prompt('Chiave chiavetta per negozio', 'ID del negozio:', ui.ButtonSet.OK_CANCEL);
+  if (answer.getSelectedButton() !== ui.Button.OK) {
+    return;
+  }
+  let storeId;
+  try {
+    storeId = normalizeStoreId(answer.getResponseText());
+  } catch (error) {
+    ui.alert('Errore', 'ID negozio non valido.', ui.ButtonSet.OK);
+    return;
+  }
+  writeAuditLog('admin', 'store_stick_key_shown', storeId, 'SUCCESS');
+  ui.alert(
+    'Chiave chiavetta del negozio ' + storeId,
+    'Nel file AvvioPC_Negozio.ini nella radice della chiavetta:\n\n[Cloud]\nstore_id=' + storeId +
+    '\nstick_key=' + deriveStoreStickKey(storeId) +
+    '\n\nDi solito non serve: il creatore della chiavetta la ottiene da solo con il codice di abbinamento.',
     ui.ButtonSet.OK
   );
 }
