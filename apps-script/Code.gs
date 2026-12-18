@@ -186,6 +186,7 @@ const AUTO_GENERATED_SECRETS = [
   'POWERSHELL_API_KEY',   // PowerShell provisioning
   'PRINT_DAEMON_KEY',     // print daemon, legacy key shared by every store (see section 11)
   'PRINT_DAEMON_MASTER_KEY', // derives the per-store daemon keys; never leaves Script Properties
+  'STICK_MASTER_KEY',     // derives the per-store USB stick keys; never leaves Script Properties
   'ENCRYPTION_KEY',       // AES key for sheet fields
   'MAC_KEY',              // HMAC key for ciphertext integrity
   'PIN_PEPPER',           // secret pepper for PIN hashes
@@ -809,7 +810,8 @@ function doGet(e) {
  *   - login                              (APP_API_KEY + PIN)
  *   - get_print_jobs, confirm_print_jobs (per-store daemon key, or legacy PRINT_DAEMON_KEY)
  *   - pair_daemon                        (one-time pairing code made by a logged-in operator)
- *   - provision_serial, upload_logs      (POWERSHELL_API_KEY)
+ *   - provision_serial, upload_logs      (per-store stick key, or legacy POWERSHELL_API_KEY)
+ *   - pair_stick                         (one-time pairing code made by a logged-in operator)
  *   - list_logs, get_logs                (LOG_READER_KEY, developer PC only)
  *   - everything else                    (valid session token required)
  * A request without "action" is treated as insert_record (legacy clients).
@@ -839,19 +841,18 @@ function doPost(e) {
     }
     if (action === 'provision_serial') {
       enforceRateLimit('provisioning', 120, 60);
-      if (!isValidKey(payload.api_key, 'POWERSHELL_API_KEY')) {
-        writeAuditLog('powershell', 'provisioning', '-', 'DENIED');
-        throw new AppError(MSG.UNAUTHORIZED);
-      }
-      return successResponse(handleProvisioningRequest(payload.serial));
+      const stick = requireStickAccess(payload, 'provisioning');
+      return successResponse(handleProvisioningRequest(payload.serial, stick.storeId));
     }
     if (action === 'upload_logs') {
       enforceRateLimit('log_upload', 60, 60);
-      if (!isValidKey(payload.api_key, 'POWERSHELL_API_KEY')) {
-        writeAuditLog('powershell', 'upload_logs', '-', 'DENIED');
-        throw new AppError(MSG.UNAUTHORIZED);
-      }
+      requireStickAccess(payload, 'upload_logs');
       return successResponse(handleLogUpload(payload));
+    }
+    if (action === 'pair_stick') {
+      // Same codes as pair_daemon (6 digits, 10 minutes, single use), same limit
+      enforceRateLimit('daemon_pair', 5, 60);
+      return successResponse(handlePairStick(payload));
     }
     // Reading the logs uses its own key: POWERSHELL_API_KEY ships on every USB stick.
     if (action === 'list_logs' || action === 'get_logs') {
@@ -1292,7 +1293,8 @@ function handleArmRestore(payload, session) {
 // Exact serial match only: partial matches could hand the credentials of
 // one PC to a different machine.
 
-function handleProvisioningRequest(rawSerial) {
+// stickStoreId: store of the per-store stick key, or null for the legacy shared key.
+function handleProvisioningRequest(rawSerial, stickStoreId) {
   const serial = normalizeSerial(rawSerial);
 
   // The lock makes "check armed + consume one delivery" atomic.
@@ -1308,6 +1310,15 @@ function handleProvisioningRequest(rawSerial) {
     }
 
     const row = data[rowIndex];
+    // A store's stick only receives the PCs registered by that store. Checked before the arming state and
+    // answered like an unknown serial: a stick of another store learns nothing and consumes no delivery.
+    if (stickStoreId && String(row[DATA_COL.STORE_ID]).trim() !== stickStoreId) {
+      writeAuditLog('powershell', 'provisioning', serial, 'STORE_MISMATCH (stick ' + stickStoreId + ')');
+      sendSecurityAlert('stick_store_mismatch_' + stickStoreId, 3600,
+        'La chiavetta del negozio ' + stickStoreId + ' ha chiesto i dati di un PC registrato da un altro negozio. ' +
+        'Se nessuno ha portato un PC da un negozio all\'altro, controlla AUDIT_LOG.');
+      return { status: 'not_found' };
+    }
     if (TEST_VM_SERIALS.indexOf(serial) !== -1) {
       writeAuditLog('powershell', 'provisioning', serial, 'SUCCESS (test VM, arming bypassed)');
       return buildProvisioningResponse(row);
@@ -1438,6 +1449,67 @@ function requireDaemonAccess(payload, action) {
   return storeId;
 }
 
+// ---- Per-store USB stick keys -------------------------------------------
+// Same scheme as the daemon: each store's stick has its own key, HMAC-SHA256(STICK_MASTER_KEY,
+// "stick:" + storeId), obtained once with a pairing code when the stick is made (AvvioPC Pro USB Maker)
+// and written on the stick, never inside the public package. With it a stick only receives the PCs of its
+// own store. The old key shared by every stick (POWERSHELL_API_KEY, inside the package) keeps working until
+// the Script Property POWERSHELL_LEGACY_KEY_ALLOWED is set to "false": check AUDIT_LOG for LEGACY_KEY rows
+// of action "provisioning" first. Deleting STICK_MASTER_KEY revokes every stick at once.
+
+const STICK_MASTER_KEY_PROPERTY = 'STICK_MASTER_KEY';
+
+function getStickMasterKey() {
+  const props = PropertiesService.getScriptProperties();
+  let master = props.getProperty(STICK_MASTER_KEY_PROPERTY);
+  if (!master) {
+    master = withScriptLock(function () {
+      const existing = props.getProperty(STICK_MASTER_KEY_PROPERTY);
+      if (existing) return existing;
+      const created = generateRandomSecret();
+      props.setProperty(STICK_MASTER_KEY_PROPERTY, created);
+      return created;
+    });
+  }
+  return master;
+}
+
+function deriveStoreStickKey(storeId) {
+  return computeHmacHex('stick:' + storeId, getStickMasterKey());
+}
+
+function isLegacyStickKeyAllowed() {
+  return getSecret('POWERSHELL_LEGACY_KEY_ALLOWED') !== 'false';
+}
+
+/**
+ * Checks the key of a USB stick request. Returns { storeId } for a per-store key, { storeId: null } for
+ * the legacy shared key; throws UNAUTHORIZED otherwise.
+ */
+function requireStickAccess(payload, action) {
+  if (payload.stick_key !== undefined && payload.stick_key !== null && payload.stick_key !== '') {
+    let storeId = '';
+    try {
+      storeId = normalizeStoreId(payload.store_id);
+    } catch (error) {
+      storeId = '';
+    }
+    if (storeId && typeof payload.stick_key === 'string' &&
+        constantTimeEquals(payload.stick_key, deriveStoreStickKey(storeId))) {
+      return { storeId: storeId };
+    }
+    writeAuditLogThrottled(action + '_stick_denied_' + (storeId || '-'), 600, 'powershell', action, storeId || '-', 'DENIED');
+    throw new AppError(MSG.UNAUTHORIZED);
+  }
+  if (isLegacyStickKeyAllowed() && isValidKey(payload.api_key, 'POWERSHELL_API_KEY')) {
+    // One row per action per day: shows that sticks without a store key are still around
+    writeAuditLogThrottled('legacy_stick_key_' + action, 86400, 'powershell', action, '-', 'LEGACY_KEY');
+    return { storeId: null };
+  }
+  writeAuditLog('powershell', action, '-', 'DENIED');
+  throw new AppError(MSG.UNAUTHORIZED);
+}
+
 // ---- Pairing a print daemon with a one-time code ------------------------
 // A logged-in operator asks the web app for a code (6 digits, valid 10 minutes, usable once) and types
 // it into the daemon settings on the store PC. The daemon swaps it for its store ID and store key, so
@@ -1490,6 +1562,18 @@ function handleDaemonPairingCode(session) {
 }
 
 function handlePairDaemon(payload) {
+  const entry = consumePairingCode(payload, 'print_daemon', 'pair_daemon');
+  return { store_id: entry.storeId, daemon_key: deriveStoreDaemonKey(entry.storeId) };
+}
+
+// The same one-time codes pair the store's USB stick (AvvioPC Pro USB Maker asks for one).
+function handlePairStick(payload) {
+  const entry = consumePairingCode(payload, 'usb_maker', 'pair_stick');
+  return { store_id: entry.storeId, stick_key: deriveStoreStickKey(entry.storeId) };
+}
+
+/** Validates and uses up a pairing code. Returns { storeId, operatorId } of the operator who made it. */
+function consumePairingCode(payload, actor, action) {
   const code = String(payload.code === undefined || payload.code === null ? '' : payload.code)
     .replace(/\s/g, '');
   if (!DAEMON_PAIRING_CODE_PATTERN.test(code)) {
@@ -1500,7 +1584,7 @@ function handlePairDaemon(payload) {
     const cache = CacheService.getScriptCache();
     const raw = cache.get(daemonPairingCacheKey(code));
     if (!raw) {
-      writeAuditLogThrottled('pair_daemon_failed', 600, 'print_daemon', 'pair_daemon', '-', 'FAILED');
+      writeAuditLogThrottled(action + '_failed', 600, actor, action, '-', 'FAILED');
       throw new AppError('Codice di abbinamento non valido o scaduto. Generane uno nuovo dalla web app.');
     }
     // Used once: removed before anything else can read it
@@ -1516,8 +1600,8 @@ function handlePairDaemon(payload) {
     if (cache.get('daemon_pair_op_' + entry.operatorId) === code) {
       cache.remove('daemon_pair_op_' + entry.operatorId);
     }
-    writeAuditLog(entry.operatorId, 'pair_daemon', storeId, 'PAIRED');
-    return { store_id: storeId, daemon_key: deriveStoreDaemonKey(storeId) };
+    writeAuditLog(entry.operatorId, action, storeId, 'PAIRED');
+    return { storeId: storeId, operatorId: entry.operatorId };
   });
 }
 
@@ -2362,6 +2446,7 @@ function onOpen() {
     .createMenu('AvvioPC Tools')
     .addItem('Genera Hash PIN', 'generatePinHashFromPrompt')
     .addItem('Genera chiave demone per negozio', 'generateStoreDaemonKeyFromPrompt')
+    .addItem('Genera chiave chiavetta per negozio', 'generateStoreStickKeyFromPrompt')
     .addSeparator()
     .addItem('Aggiorna formato cifratura', 'runEncryptionUpgradeFromMenu')
     .addItem('Ruota chiavi di cifratura', 'runKeyRotationFromMenu')
@@ -2395,6 +2480,30 @@ function generateStoreDaemonKeyFromPrompt() {
     'Copia questa chiave nel campo "daemon_key" del demone di stampa del negozio ' + storeId +
     ' (reinstallando il demone o modificando config.json):\n\n' + deriveStoreDaemonKey(storeId) +
     '\n\nFunziona solo per questo negozio. Non mandarla in chat o per email: dettala o copiala sul posto.',
+    ui.ButtonSet.OK
+  );
+}
+
+// For a test ppkg or a stick made by hand: the key goes in AvvioPC_Negozio.ini on the stick root.
+function generateStoreStickKeyFromPrompt() {
+  const ui = SpreadsheetApp.getUi();
+  const answer = ui.prompt('Chiave chiavetta per negozio', 'ID del negozio:', ui.ButtonSet.OK_CANCEL);
+  if (answer.getSelectedButton() !== ui.Button.OK) {
+    return;
+  }
+  let storeId;
+  try {
+    storeId = normalizeStoreId(answer.getResponseText());
+  } catch (error) {
+    ui.alert('Errore', 'ID negozio non valido.', ui.ButtonSet.OK);
+    return;
+  }
+  writeAuditLog('admin', 'store_stick_key_shown', storeId, 'SUCCESS');
+  ui.alert(
+    'Chiave chiavetta del negozio ' + storeId,
+    'Nel file AvvioPC_Negozio.ini nella radice della chiavetta:\n\n[Cloud]\nstore_id=' + storeId +
+    '\nstick_key=' + deriveStoreStickKey(storeId) +
+    '\n\nDi solito non serve: il creatore della chiavetta la ottiene da solo con il codice di abbinamento.',
     ui.ButtonSet.OK
   );
 }
