@@ -120,8 +120,9 @@ const SESSION_TTL_SECONDS = 21600;      // CacheService hard limit: 6 hours
 // Customer records are kept this long (re-provisioning, license recovery),
 // then deleted by purgeExpiredRecords().
 const RETENTION_MONTHS = 24;
-// AUDIT_LOG rows are kept this many days: it only serves recent troubleshooting.
-const AUDIT_LOG_RETENTION_DAYS = 7;
+// AUDIT_LOG rows are kept this many days. 90 days, not less: after a data breach the Garante must be told
+// within 72 hours which customers were involved, and an access found weeks later must still leave a trace.
+const AUDIT_LOG_RETENTION_DAYS = 90;
 // Provisioning logs uploaded by the PCs (Drive folder PROVISIONING_LOG_FOLDER) are kept this many days.
 const PROVISIONING_LOG_RETENTION_DAYS = 90;
 const PROVISIONING_LOG_FOLDER = 'AvvioPC_Logs';
@@ -129,6 +130,17 @@ const PROVISIONING_LOG_MAX_FILES = 20;
 const PROVISIONING_LOG_MAX_BYTES = 2 * 1024 * 1024;   // per upload, decoded
 const LOGIN_MAX_FAILURES = 5;
 const LOGIN_LOCKOUT_SECONDS = 900;      // 15 minutes
+// Second, longer lock: an attacker who waits out the 15-minute lock gets at most this many tries per 6 hours
+const LOGIN_LONG_MAX_FAILURES = 15;
+const LOGIN_LONG_WINDOW_SECONDS = 21600; // 6 hours (CacheService maximum)
+// Wrong PINs of all operators together in one hour that trigger an alert to the developer (ntfy)
+const LOGIN_ALERT_FAILURES_PER_HOUR = 20;
+// Provisioning log uploads (POWERSHELL_API_KEY ships on every USB stick, so these caps bound what a lost
+// stick can do to the Drive quota): bytes per day in total, uploads per serial per day, and uploads per day
+// for serials not in AVVIOPC_DATA (a PC whose registration was forgotten still gets its logs analysed).
+const PROVISIONING_LOG_DAILY_MAX_BYTES = 50 * 1024 * 1024;
+const PROVISIONING_LOG_MAX_UPLOADS_PER_SERIAL = 5;
+const PROVISIONING_LOG_MAX_UNKNOWN_UPLOADS = 10;
 const LOCK_TIMEOUT_MS = 10000;
 const MAX_REQUEST_BODY_LENGTH = 5000000;
 
@@ -433,6 +445,43 @@ function writeAuditLogThrottled(throttleKey, ttlSeconds, actor, action, target, 
   }
   cache.put(cacheKey, '1', ttlSeconds);
   writeAuditLog(actor, action, target, outcome);
+}
+
+// ---- Security alerts ----------------------------------------------------
+// Push notification to the developer through ntfy (https://ntfy.sh), the same service Prince already
+// uses. Optional: without the Script Property NTFY_TOPIC nothing is sent. Uses UrlFetchApp, already
+// authorized for the other calls, so no new permission is needed. The same alert is sent at most once
+// per throttle window. Never contains customer data. Never breaks the request.
+function sendSecurityAlert(throttleKey, ttlSeconds, message) {
+  try {
+    const topic = PropertiesService.getScriptProperties().getProperty('NTFY_TOPIC');
+    if (!topic || !/^[A-Za-z0-9_\-]{1,64}$/.test(topic)) {
+      return;
+    }
+    const cache = CacheService.getScriptCache();
+    const cacheKey = 'alert_throttle:' + throttleKey;
+    if (cache.get(cacheKey)) {
+      return;
+    }
+    cache.put(cacheKey, '1', ttlSeconds);
+    UrlFetchApp.fetch('https://ntfy.sh/' + topic, {
+      method: 'post',
+      muteHttpExceptions: true,
+      headers: { Title: 'AvvioPC Pro: allarme sicurezza', Priority: 'high', Tags: 'warning' },
+      payload: String(message).slice(0, 500)
+    });
+    writeAuditLog('system', 'security_alert', throttleKey, 'SENT');
+  } catch (error) {
+    console.error('Security alert failure: ' + error);
+  }
+}
+
+// Approximate counter in the script cache (no locking, like enforceRateLimit). Returns the new value.
+function incrementCacheCounter(key, ttlSeconds) {
+  const cache = CacheService.getScriptCache();
+  const value = parseInt(cache.get(key) || '0', 10) + 1;
+  cache.put(key, String(value), ttlSeconds);
+  return value;
 }
 
 function hashPin(pin, operatorId) {
@@ -867,7 +916,12 @@ function handleLogin(payload) {
 
   const cache = CacheService.getScriptCache();
   const failKey = 'login_fail_' + operatorId;
+  const longFailKey = 'login_fail_long_' + operatorId;
   const failCount = parseInt(cache.get(failKey) || '0', 10);
+  if (parseInt(cache.get(longFailKey) || '0', 10) >= LOGIN_LONG_MAX_FAILURES) {
+    writeAuditLog(operatorId, 'login', '-', 'LOCKED_OUT_LONG');
+    throw new AppError('Troppi tentativi falliti. Account bloccato per alcune ore: chiedi al referente di AvvioPC.');
+  }
   if (failCount >= LOGIN_MAX_FAILURES) {
     writeAuditLog(operatorId, 'login', '-', 'LOCKED_OUT');
     throw new AppError('Troppi tentativi falliti. Account bloccato per 15 minuti.');
@@ -892,11 +946,22 @@ function handleLogin(payload) {
 
   if (!isValid) {
     cache.put(failKey, String(failCount + 1), LOGIN_LOCKOUT_SECONDS);
+    const longFailures = incrementCacheCounter(longFailKey, LOGIN_LONG_WINDOW_SECONDS);
     writeAuditLog(operatorId, 'login', '-', 'FAILED');
+    if (longFailures === LOGIN_LONG_MAX_FAILURES) {
+      sendSecurityAlert('login_long_lock_' + operatorId, LOGIN_LONG_WINDOW_SECONDS,
+        'Operatore ' + operatorId + ': ' + LOGIN_LONG_MAX_FAILURES + ' PIN sbagliati in 6 ore, account bloccato per alcune ore. Controlla AUDIT_LOG.');
+    }
+    const hourKey = 'login_fail_hour_' + Utilities.formatDate(new Date(), TIMEZONE, 'yyyyMMddHH');
+    if (incrementCacheCounter(hourKey, 3600) >= LOGIN_ALERT_FAILURES_PER_HOUR) {
+      sendSecurityAlert('login_failures_hour', 3600,
+        'Più di ' + LOGIN_ALERT_FAILURES_PER_HOUR + ' PIN sbagliati nell\'ultima ora su tutti gli operatori: possibile tentativo di accesso. Controlla AUDIT_LOG.');
+    }
     throw new AppError(MSG.INVALID_CREDENTIALS);
   }
 
   cache.remove(failKey);
+  cache.remove(longFailKey);
   const storeId = String(operatorRow[OPERATOR_COL.STORE_ID]).trim();
   const token = createSession(operatorId, storeId);
   writeAuditLog(operatorId, 'login', storeId, 'SUCCESS');
@@ -909,11 +974,13 @@ function handleGetOperators() {
   for (let i = 1; i < rows.length; i++) {
     const isActive = String(rows[i][OPERATOR_COL.STATUS]).trim().toUpperCase() === 'ACTIVE';
     if (isActive && rows[i][OPERATOR_COL.ID] !== '') {
-      // The PIN hash is never returned.
+      // This list is public (APP_API_KEY is in the web app source): only first name and the initial
+      // of the surname, enough for colleagues to find themselves in the login menu. The PIN hash is never returned.
+      const lastName = String(rows[i][OPERATOR_COL.LAST_NAME] || '').trim();
       operators.push({
         id: rows[i][OPERATOR_COL.ID],
-        firstName: rows[i][OPERATOR_COL.FIRST_NAME],
-        lastName: rows[i][OPERATOR_COL.LAST_NAME],
+        firstName: String(rows[i][OPERATOR_COL.FIRST_NAME] || '').trim(),
+        lastName: lastName ? lastName.charAt(0).toUpperCase() + '.' : '',
         storeId: rows[i][OPERATOR_COL.STORE_ID]
       });
     }
@@ -1904,10 +1971,69 @@ function purgeExpiredRecords() {
   } catch (error) {
     writeAuditLog('system', 'log_purge', '-', 'ERROR');
   }
+  try {
+    purgeOldLogQuotaCounters();
+  } catch (error) {
+    writeAuditLog('system', 'log_quota_purge', '-', 'ERROR');
+  }
   return deletedCount;
 }
 
 // ---- Provisioning logs on Drive -----------------------------------------
+
+// Daily caps on log uploads (see PROVISIONING_LOG_DAILY_MAX_BYTES). Counters live in Script Properties,
+// one key per day, under the script lock; keys of past days are removed by the nightly job.
+function reserveLogUploadQuota(serial, bytes) {
+  const day = Utilities.formatDate(new Date(), TIMEZONE, 'yyyyMMdd');
+  const data = getSheetOrThrow(SHEET_DATA).getDataRange().getValues();
+  const isKnown = findRecordRow(data, serial) !== -1 || TEST_VM_SERIALS.indexOf(serial) !== -1;
+
+  withScriptLock(function () {
+    const props = PropertiesService.getScriptProperties();
+    const bytesKey = 'logq_' + day + '_bytes';
+    const serialKey = 'logq_' + day + '_s_' + computeHmacHex(serial, 'log-quota').slice(0, 16);
+    const unknownKey = 'logq_' + day + '_unknown';
+    const usedBytes = parseInt(props.getProperty(bytesKey) || '0', 10);
+    const serialUploads = parseInt(props.getProperty(serialKey) || '0', 10);
+    const unknownUploads = parseInt(props.getProperty(unknownKey) || '0', 10);
+
+    let refusal = null;
+    if (usedBytes + bytes > PROVISIONING_LOG_DAILY_MAX_BYTES) {
+      refusal = 'DAILY_BYTES';
+    } else if (serialUploads >= PROVISIONING_LOG_MAX_UPLOADS_PER_SERIAL && TEST_VM_SERIALS.indexOf(serial) === -1) {
+      refusal = 'SERIAL_UPLOADS';
+    } else if (!isKnown && unknownUploads >= PROVISIONING_LOG_MAX_UNKNOWN_UPLOADS) {
+      refusal = 'UNKNOWN_UPLOADS';
+    }
+    if (refusal) {
+      writeAuditLogThrottled('log_quota_' + refusal, 3600, 'powershell', 'upload_logs', serial, 'QUOTA:' + refusal);
+      if (refusal !== 'SERIAL_UPLOADS') {
+        sendSecurityAlert('log_quota_' + refusal, 21600,
+          'Caricamento dei log rifiutato (' + refusal + '): troppi log oggi. Se non è un giorno di molte installazioni, la chiave della chiavetta può essere in mano a qualcun altro.');
+      }
+      throw new AppError('Limite giornaliero dei log raggiunto.');
+    }
+
+    const update = {};
+    update[bytesKey] = String(usedBytes + bytes);
+    update[serialKey] = String(serialUploads + 1);
+    if (!isKnown) {
+      update[unknownKey] = String(unknownUploads + 1);
+    }
+    props.setProperties(update);
+  });
+}
+
+// Removes the log quota counters of past days (called by the nightly job).
+function purgeOldLogQuotaCounters() {
+  const today = 'logq_' + Utilities.formatDate(new Date(), TIMEZONE, 'yyyyMMdd') + '_';
+  const props = PropertiesService.getScriptProperties();
+  Object.keys(props.getProperties()).forEach(function (key) {
+    if (key.indexOf('logq_') === 0 && key.indexOf(today) !== 0) {
+      props.deleteProperty(key);
+    }
+  });
+}
 // Phase 3 of every PC uploads its (already sanitized) logs at the end, so problem machines
 // can be analysed later without a USB stick. One subfolder per run:
 //   AvvioPC_Logs/<yyyy-MM-dd_HHmmss>_<SERIAL>_<OUTCOME>/phaseN.log
@@ -1951,6 +2077,8 @@ function handleLogUpload(payload) {
     }
     return Utilities.newBlob(bytes, 'text/plain', name);
   });
+
+  reserveLogUploadQuota(serial, totalBytes);
 
   const stamp = Utilities.formatDate(new Date(), 'Europe/Rome', 'yyyy-MM-dd_HHmmss');
   const folderName = stamp + '_' + serial.replace(/[^A-Z0-9\-]/g, '_') + '_' + outcome;

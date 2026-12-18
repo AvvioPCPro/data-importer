@@ -87,3 +87,13 @@ Ogni negozio ha una chiave del demone diversa, che apre solo la propria coda di 
 - Nel frattempo la vecchia chiave uguale per tutti (`PRINT_DAEMON_KEY`) continua a funzionare. Ogni negozio che la usa ancora lascia una riga `LEGACY_KEY` al giorno in AUDIT_LOG.
 - Quando in AUDIT_LOG non compaiono più righe `LEGACY_KEY` per qualche giorno, aggiungi nelle Proprietà script `PRINT_DAEMON_LEGACY_KEY_ALLOWED` = `false`. Da quel momento la vecchia chiave non apre più nulla.
 - Per cambiare tutte le chiavi dei negozi (per esempio se una è finita in mani sbagliate), cancella `PRINT_DAEMON_MASTER_KEY` dalle Proprietà script: al primo accesso ne nasce una nuova e tutti i demoni vanno aggiornati.
+
+## Allarmi e limiti contro gli abusi
+
+- **AUDIT_LOG resta 90 giorni** (prima 7). In caso di violazione il Garante va avvisato entro 72 ore e bisogna sapere quali clienti sono coinvolti.
+- **Allarmi su ntfy.** Aggiungi nelle Proprietà script `NTFY_TOPIC` con il nome del tuo argomento ntfy (lo stesso che usi sul PC, solo lettere, cifre, `-` e `_`). Senza questa proprietà non parte nessun allarme. Gli allarmi non contengono dati dei clienti e arrivano al massimo una volta per finestra di tempo:
+  - più di 20 PIN sbagliati in un'ora su tutti gli operatori;
+  - un operatore con 15 PIN sbagliati in 6 ore (il suo accesso resta bloccato fino a 6 ore);
+  - log della chiavetta rifiutati per troppi caricamenti nella giornata.
+- **Elenco operatori nella schermata di accesso:** mostra solo nome e iniziale del cognome ("Mario R."). L'elenco è leggibile da chiunque abbia la chiave pubblica della web app, quindi niente cognomi completi.
+- **Log della chiavetta:** al massimo 50 MB al giorno in tutto, 5 caricamenti al giorno per seriale (la VM di test è esclusa) e 10 al giorno per seriali che non sono nel foglio. Un caricamento rifiutato non ferma mai l'installazione del PC.
