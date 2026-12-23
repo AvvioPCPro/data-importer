@@ -59,12 +59,26 @@ const DATA_COL = {
   PRINT_STATUS: 13,
   ARMED_UNTIL: 14,       // epoch milliseconds; provisioning is allowed only before this instant
   ARM_ATTEMPTS_LEFT: 15, // deliveries still allowed while the serial is armed
-  MS_PASSWORD_SET_AT: 16 // epoch milliseconds of the last time the Microsoft password was written
+  MS_PASSWORD_SET_AT: 16, // epoch milliseconds of the last time the Microsoft password was written
+  JOB_DONE_AT: 17        // epoch milliseconds of the end of the installation, while the row waits for its print
 };
-const DATA_COLUMN_COUNT = 17;
+const DATA_COLUMN_COUNT = 18;
 const DATA_HEADER_ARMED_UNTIL = 'ARMED_UNTIL';
 const DATA_HEADER_ARM_ATTEMPTS = 'ARM_ATTEMPTS_LEFT';
 const DATA_HEADER_MS_PASSWORD_SET_AT = 'MS_PASSWORD_SET_AT';
+const DATA_HEADER_JOB_DONE_AT = 'JOB_DONE_AT';
+
+// Customer data lives only as long as the job (decided 2026-12-23): the row is deleted when phase 3 of the
+// USB stick reports the end of the installation AND the print daemon has confirmed the paper report, which
+// from then on is the only copy. No automatic restore afterwards: a PC that comes back is registered again.
+// Jobs never finished (customer who gives up, PC that never sent the signal) are deleted by the nightly job
+// after UNFINISHED_JOB_RETENTION_DAYS without activity, once the Script Property JOB_EXPIRY_ENABLED is
+// "true". Turning it on also deletes, the first night, every older record kept under the previous rule.
+const UNFINISHED_JOB_RETENTION_DAYS = 7;
+const JOB_STATE = { DELETED: 'deleted', WAITING_PRINT: 'waiting_print', HOLD: 'hold', NOT_FOUND: 'not_found', TEST_VM: 'test_vm' };
+// Outcomes sent by phase 3: finished, or on hold (manual work left, the deferred cleanup reports the end)
+const JOB_OUTCOMES_DONE = ['OK', 'ISSUES'];
+const JOB_OUTCOME_HOLD = 'HOLD';
 
 // Customer Microsoft password retention (decided 2026-12-06): the password is kept
 // MS_PASSWORD_RETENTION_DAYS after it was last written, then the nightly job replaces it with
@@ -113,12 +127,14 @@ const PRINT_STATUS = {
 // If true, the daemon must call "confirm_print_jobs" after printing.
 // Jobs not confirmed within PRINT_CLAIM_SECONDS are delivered again.
 // If false (legacy behaviour), jobs are marked PRINTED as soon as delivered.
-const PRINT_REQUIRES_CONFIRMATION = false;
+// Must stay true: a finished job is deleted as soon as it is PRINTED (see JOB_DONE_AT), so PRINTED has to
+// mean "printed", not "delivered". Every daemon released since v2026.12.06.1349 sends the confirmation.
+const PRINT_REQUIRES_CONFIRMATION = true;
 const PRINT_CLAIM_SECONDS = 300;
 
 const SESSION_TTL_SECONDS = 21600;      // CacheService hard limit: 6 hours
 // Customer records are kept this long (re-provisioning, license recovery),
-// then deleted by purgeExpiredRecords().
+// then deleted by purgeExpiredRecords(). Superseded by UNFINISHED_JOB_RETENTION_DAYS once JOB_EXPIRY_ENABLED is on.
 const RETENTION_MONTHS = 24;
 // AUDIT_LOG rows are kept this many days. 90 days, not less: after a data breach the Garante must be told
 // within 72 hours which customers were involved, and an access found weeks later must still leave a trace.
@@ -846,8 +862,20 @@ function doPost(e) {
     }
     if (action === 'upload_logs') {
       enforceRateLimit('log_upload', 60, 60);
-      requireStickAccess(payload, 'upload_logs');
-      return successResponse(handleLogUpload(payload));
+      const logStick = requireStickAccess(payload, 'upload_logs');
+      let uploadResult = null;
+      try {
+        uploadResult = handleLogUpload(payload);
+      } finally {
+        // Sticks made before complete_job existed report the end of the job only here, with the outcome of
+        // the logs. Also when the logs are refused (daily quota): the customer's data must go anyway.
+        completeJobFromLogUpload(payload, logStick.storeId);
+      }
+      return successResponse(uploadResult);
+    }
+    if (action === 'complete_job') {
+      enforceRateLimit('complete_job', 60, 60);
+      return successResponse(handleCompleteJob(payload));
     }
     if (action === 'pair_stick') {
       // Same codes as pair_daemon (6 digits, 10 minutes, single use), same limit
@@ -1099,7 +1127,8 @@ function handleInsertRecord(payload, session) {
       PRINT_STATUS.PENDING,
       Date.now() + ARM_HOURS_ON_REGISTRATION * 3600 * 1000,
       ARM_MAX_DELIVERIES,
-      record.msPassword ? Date.now() : ''
+      record.msPassword ? Date.now() : '',
+      ''
     ]);
 
     writeAuditLog(session.operatorId, 'insert_record', record.pcSerial, 'SUCCESS');
@@ -1230,11 +1259,13 @@ function ensureArmingColumns(sheet) {
   if (sheet.getMaxColumns() < DATA_COLUMN_COUNT) {
     sheet.insertColumnsAfter(sheet.getMaxColumns(), DATA_COLUMN_COUNT - sheet.getMaxColumns());
   }
-  const headerCell = sheet.getRange(1, DATA_COL.ARMED_UNTIL + 1, 1, 3);
+  const headerCell = sheet.getRange(1, DATA_COL.ARMED_UNTIL + 1, 1, 4);
   const headers = headerCell.getValues()[0];
   if (String(headers[0]).trim() !== DATA_HEADER_ARMED_UNTIL ||
-      String(headers[2]).trim() !== DATA_HEADER_MS_PASSWORD_SET_AT) {
-    headerCell.setValues([[DATA_HEADER_ARMED_UNTIL, DATA_HEADER_ARM_ATTEMPTS, DATA_HEADER_MS_PASSWORD_SET_AT]]);
+      String(headers[2]).trim() !== DATA_HEADER_MS_PASSWORD_SET_AT ||
+      String(headers[3]).trim() !== DATA_HEADER_JOB_DONE_AT) {
+    headerCell.setValues([[DATA_HEADER_ARMED_UNTIL, DATA_HEADER_ARM_ATTEMPTS, DATA_HEADER_MS_PASSWORD_SET_AT,
+      DATA_HEADER_JOB_DONE_AT]]);
   }
 }
 
@@ -1270,6 +1301,8 @@ function handleArmRestore(payload, session) {
     const armedUntil = Date.now() + ARM_HOURS_ON_RESTORE * 3600 * 1000;
     sheet.getRange(rowIndex + 1, DATA_COL.ARMED_UNTIL + 1, 1, 2)
       .setValues([[armedUntil, ARM_MAX_DELIVERIES]]);
+    // The PC is being installed again: the job is open, its end will be reported again
+    sheet.getRange(rowIndex + 1, DATA_COL.JOB_DONE_AT + 1).setValue('');
     writeAuditLog(session.operatorId, 'arm_restore', serial, 'SUCCESS');
     const passwordPurged = isPurgedPasswordMarker(data[rowIndex][DATA_COL.MS_PASSWORD]);
     return {
@@ -1362,6 +1395,88 @@ function buildProvisioningResponse(row) {
     msa_password_purged_on: msPassword.purgedOn,
     windows_update: row[DATA_COL.WINDOWS_UPDATE]
   };
+}
+
+// ---- End of the installation: the customer's data is deleted -------------
+// complete_job, sent by phase 3 just before the final reboot, while the PC still has network and key:
+//   outcome OK / ISSUES : the job is over, the row is deleted (or marked, if the report is not printed yet)
+//   outcome HOLD        : manual work left on the PC. Nothing is deleted; the answer carries a token that
+//                         lets the deferred cleanup report the end at a later logon, when the PC no longer
+//                         holds any key. The token is good for that single row and only for its deletion.
+//   token               : sent by the deferred cleanup, same effect as OK
+
+function jobCompletionToken(row) {
+  return computeHmacHex('job:' + String(row[DATA_COL.PC_SERIAL]).trim().toUpperCase() + ':' +
+    String(row[DATA_COL.TIMESTAMP]), getStickMasterKey());
+}
+
+function handleCompleteJob(payload) {
+  if (payload.token) {
+    return completeJob(payload.serial, JOB_OUTCOMES_DONE[0], null, String(payload.token));
+  }
+  const stick = requireStickAccess(payload, 'complete_job');
+  return completeJob(payload.serial, payload.outcome, stick.storeId, null);
+}
+
+/** Never throws: the log upload has its own answer and must not fail because of this. */
+function completeJobFromLogUpload(payload, stickStoreId) {
+  try {
+    const outcome = String(payload.outcome || '').toUpperCase();
+    if (JOB_OUTCOMES_DONE.indexOf(outcome) !== -1) {
+      completeJob(payload.serial, outcome, stickStoreId, null);
+    }
+  } catch (error) {
+    console.error('Job completion from the log upload failed: ' + error);
+  }
+}
+
+// stickStoreId: store of the stick key, null for the legacy shared key or for a token.
+function completeJob(rawSerial, rawOutcome, stickStoreId, token) {
+  const serial = normalizeSerial(rawSerial);
+  const outcome = String(rawOutcome || '').toUpperCase();
+  const isDone = JOB_OUTCOMES_DONE.indexOf(outcome) !== -1;
+  if (!isDone && outcome !== JOB_OUTCOME_HOLD) {
+    throw new AppError(MSG.INVALID_REQUEST);
+  }
+  if (TEST_VM_SERIALS.indexOf(serial) !== -1) {
+    return { job: JOB_STATE.TEST_VM };   // its row is reused by every test run
+  }
+
+  return withScriptLock(function () {
+    const sheet = getSheetOrThrow(SHEET_DATA);
+    const data = sheet.getDataRange().getValues();
+    const rowIndex = findRecordRow(data, serial);
+    const row = rowIndex === -1 ? null : data[rowIndex];
+
+    // Refused like an unknown serial: row of another store, wrong token, or data never delivered to a PC
+    // since the serial was last armed (a key alone must not be enough to delete a waiting job).
+    const isAllowed = row !== null &&
+      (!stickStoreId || String(row[DATA_COL.STORE_ID]).trim() === stickStoreId) &&
+      (token !== null
+        ? constantTimeEquals(token, jobCompletionToken(row))
+        : Number(row[DATA_COL.ARM_ATTEMPTS_LEFT]) < ARM_MAX_DELIVERIES);
+    if (!isAllowed) {
+      if (row !== null) {
+        writeAuditLog('powershell', 'complete_job', serial, 'DENIED');
+      }
+      return { job: JOB_STATE.NOT_FOUND };
+    }
+
+    if (!isDone) {
+      writeAuditLog('powershell', 'complete_job', serial, 'HOLD');
+      return { job: JOB_STATE.HOLD, completion_token: jobCompletionToken(row) };
+    }
+    if (String(row[DATA_COL.PRINT_STATUS]).trim() === PRINT_STATUS.DONE) {
+      sheet.deleteRow(rowIndex + 1);
+      writeAuditLog('powershell', 'complete_job', serial, 'DELETED');
+      return { job: JOB_STATE.DELETED };
+    }
+    // The paper report is the only copy left to the customer: the row waits for confirm_print_jobs
+    ensureArmingColumns(sheet);
+    sheet.getRange(rowIndex + 1, DATA_COL.JOB_DONE_AT + 1).setValue(Date.now());
+    writeAuditLog('powershell', 'complete_job', serial, 'WAITING_PRINT');
+    return { job: JOB_STATE.WAITING_PRINT };
+  });
 }
 
 
@@ -1665,7 +1780,7 @@ function handleGetPrintJobs(payload) {
   });
 }
 
-/** Used only when PRINT_REQUIRES_CONFIRMATION is true. */
+/** Used only when PRINT_REQUIRES_CONFIRMATION is true. Deletes the rows whose installation is already over. */
 function handleConfirmPrintJobs(payload) {
   const storeId = requireDaemonAccess(payload, 'confirm_print_jobs');
   const serials = Array.isArray(payload.serials) ? payload.serials.slice(0, 200) : [];
@@ -1679,19 +1794,26 @@ function handleConfirmPrintJobs(payload) {
     const cache = CacheService.getScriptCache();
     const data = sheet.getDataRange().getValues();
     let confirmed = 0;
+    let deleted = 0;
 
-    for (let i = 1; i < data.length; i++) {
+    // Bottom-up: deleting a row must not shift the rows still to check
+    for (let i = data.length - 1; i > 0; i--) {
       const serial = String(data[i][DATA_COL.PC_SERIAL]).trim().toUpperCase();
       const isSameStore = String(data[i][DATA_COL.STORE_ID]).trim() === storeId;
       const isInProgress = String(data[i][DATA_COL.PRINT_STATUS]).trim() === PRINT_STATUS.IN_PROGRESS;
       if (isSameStore && isInProgress && serialSet[serial]) {
-        sheet.getRange(i + 1, DATA_COL.PRINT_STATUS + 1).setValue(PRINT_STATUS.DONE);
+        if (Number(data[i][DATA_COL.JOB_DONE_AT]) > 0) {
+          sheet.deleteRow(i + 1);   // installation already over, only the print was missing
+          deleted++;
+        } else {
+          sheet.getRange(i + 1, DATA_COL.PRINT_STATUS + 1).setValue(PRINT_STATUS.DONE);
+        }
         cache.remove(printClaimKey(serial));
         confirmed++;
       }
     }
 
-    writeAuditLog('print_daemon', 'confirm_print_jobs', storeId, 'CONFIRMED:' + confirmed);
+    writeAuditLog('print_daemon', 'confirm_print_jobs', storeId, 'CONFIRMED:' + confirmed + (deleted ? ' DELETED:' + deleted : ''));
     return { message: 'Conferma registrata.', confirmed: confirmed };
   });
 }
@@ -2040,6 +2162,13 @@ function purgeExpiredRecords() {
 
   writeAuditLog('system', 'retention_purge', '-', 'DELETED:' + deletedCount);
 
+  // Same nightly trigger: jobs never finished
+  try {
+    purgeUnfinishedJobs();
+  } catch (error) {
+    writeAuditLog('system', 'unfinished_job_purge', '-', 'ERROR');
+  }
+
   // Same nightly trigger: customer Microsoft passwords older than MS_PASSWORD_RETENTION_DAYS
   try {
     purgeExpiredMsPasswords();
@@ -2060,6 +2189,49 @@ function purgeExpiredRecords() {
   } catch (error) {
     writeAuditLog('system', 'log_quota_purge', '-', 'ERROR');
   }
+  return deletedCount;
+}
+
+function isJobExpiryEnabled() {
+  return getSecret('JOB_EXPIRY_ENABLED') === 'true';
+}
+
+/** Epoch ms of the last sign of life of a job: registration, new password, "Prepara ripristino". */
+function getJobLastActivity(row) {
+  const created = new Date(row[DATA_COL.TIMESTAMP]).getTime();
+  const armedUntil = Number(row[DATA_COL.ARMED_UNTIL]) || 0;
+  return Math.max(isNaN(created) ? 0 : created, Number(row[DATA_COL.MS_PASSWORD_SET_AT]) || 0,
+    armedUntil - ARM_HOURS_ON_REGISTRATION * 3600 * 1000);
+}
+
+/**
+ * Deletes the jobs without activity for UNFINISHED_JOB_RETENTION_DAYS. Rows already marked JOB_DONE_AT
+ * (report never printed) always expire; the others only when JOB_EXPIRY_ENABLED is on.
+ */
+function purgeUnfinishedJobs() {
+  const cutoff = Date.now() - UNFINISHED_JOB_RETENTION_DAYS * 24 * 3600 * 1000;
+  const expireAll = isJobExpiryEnabled();
+
+  const deletedCount = withScriptLock(function () {
+    const sheet = getSheetOrThrow(SHEET_DATA);
+    const data = sheet.getDataRange().getValues();
+    let deleted = 0;
+    for (let i = data.length - 1; i > 0; i--) {
+      const row = data[i];
+      if (TEST_VM_SERIALS.indexOf(String(row[DATA_COL.PC_SERIAL]).trim().toUpperCase()) !== -1) {
+        continue;
+      }
+      const lastActivity = getJobLastActivity(row);
+      const canExpire = expireAll || Number(row[DATA_COL.JOB_DONE_AT]) > 0;
+      if (canExpire && lastActivity > 0 && lastActivity < cutoff) {
+        sheet.deleteRow(i + 1);
+        deleted++;
+      }
+    }
+    return deleted;
+  });
+
+  writeAuditLog('system', 'unfinished_job_purge', '-', 'DELETED:' + deletedCount);
   return deletedCount;
 }
 
@@ -2381,7 +2553,10 @@ function installRetentionTrigger() {
 
   writeAuditLog('admin', 'retention_trigger', '-', 'INSTALLED');
   ui.alert('Pulizia automatica attiva',
-    'Ogni notte vengono eliminati i record piu\' vecchi di ' + RETENTION_MONTHS + ' mesi.',
+    isJobExpiryEnabled()
+      ? 'Ogni notte vengono eliminati i lavori mai conclusi, fermi da ' + UNFINISHED_JOB_RETENTION_DAYS + ' giorni.'
+      : 'Ogni notte vengono eliminati i record piu\' vecchi di ' + RETENTION_MONTHS + ' mesi. Per eliminare anche i ' +
+        'lavori mai conclusi dopo ' + UNFINISHED_JOB_RETENTION_DAYS + ' giorni: proprieta\' script JOB_EXPIRY_ENABLED = true.',
     ui.ButtonSet.OK);
 }
 
