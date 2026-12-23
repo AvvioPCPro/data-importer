@@ -68,7 +68,21 @@ Su GitHub apri la pull request che ha causato il problema e usa **Revert**: crea
 - Le impostazioni della web app ("Esegui come", "Chi ha accesso") stanno in `appsscript.json`: tienilo nel repository.
 - Se aggiungi un nuovo file `.gs` o `.html`, mettilo in `apps-script/`.
 
+## Dati del cliente: cancellati a fine installazione
+
+Decisione del 23 dicembre 2026. La riga dell'intervento resta nel foglio solo finché serve.
+
+- **Installazione finita:** la fase 3 della chiavetta avvisa il backend (`complete_job`) subito prima dell'ultimo riavvio, quando il PC ha ancora rete e chiave. Se il report è già stampato la riga viene eliminata subito. Se non lo è, resta segnata in `JOB_DONE_AT` e viene eliminata appena il demone conferma la stampa.
+- **Stampa confermata:** `PRINT_REQUIRES_CONFIRMATION` è `true`. Un lavoro risulta `PRINTED` solo dopo la conferma del demone; se la stampa fallisce viene riproposto dopo 5 minuti. Tutte le versioni del demone dalla v2026.12.06.1349 mandano la conferma. La conferma dice che il report è arrivato alla stampante, non che il foglio sia uscito bene.
+- **Chiavette non ancora aggiornate:** vale come fine lavoro l'esito `OK` o `ISSUES` dei log che mandano già.
+- **Consegna sospesa** (antivirus da togliere, account da verificare): la riga resta. Il backend dà al PC un codice che permette solo di eliminare quella riga; lo usa la pulizia finale all'accesso successivo.
+- **Lavori mai conclusi:** eliminati dopo 7 giorni senza attività (`UNFINISHED_JOB_RETENTION_DAYS`). Parte solo con `JOB_EXPIRY_ENABLED` = `true` nelle Proprietà script. **Attenzione:** la prima notte elimina anche tutti i record più vecchi già presenti nel foglio. Serve la pulizia automatica attiva (menu **AvvioPC Tools → Attiva pulizia automatica dati**).
+- **Dopo la cancellazione** non esiste più il ripristino automatico: un PC che torna si registra di nuovo, copiando i dati dal report del cliente.
+- **Che cosa resta:** seriale in AUDIT_LOG e nei log della chiavetta su Drive (90 giorni, senza nome, email e password) e la cronologia versioni del foglio Google, dove i campi del cliente sono cifrati.
+
 ## Password Microsoft del cliente: cancellata dopo 30 giorni
+
+Regola precedente: riguarda solo i record rimasti nel foglio finché `JOB_EXPIRY_ENABLED` non è attivo.
 
 Decisione del 6 dicembre 2026. La password dell'account Microsoft del cliente resta nel database solo per 30 giorni dall'ultima volta che è stata salvata. Poi la pulizia notturna la sostituisce con `purged:<data>`. Il resto del record resta 24 mesi.
 
